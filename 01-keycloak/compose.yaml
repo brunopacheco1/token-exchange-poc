@@ -1,0 +1,265 @@
+# PoC 1 - multiple Keycloaks with a central Authority.
+# See README.md in this folder and ../docs/keycloak.md.
+#
+# Symmetric setup: every participant (a, b, c) runs the same four services:
+#   kc-X          its identity provider (Keycloak, realm X)
+#   trust-sync-X  applies the Authority's registry to kc-X
+#   gateway-X     authn/authz in front of service-X (port 809N on localhost)
+#   service-X     business API, only on the internal network X-internal
+# Participant c runs from the start but is NOT in the registry: it joins during the tests.
+#
+# Secrets: each service gets ONLY the variables it needs (no shared env_file).
+# Values come from .env (copy of .env.example).
+#
+# Every container uses the same hostnames as the token issuers
+# (http://kc-a:8080/realms/a, ...), so tests run INSIDE the network.
+
+x-keycloak: &keycloak
+  image: quay.io/keycloak/keycloak:${KEYCLOAK_VERSION:-26.8.2}
+  command: ["start-dev", "--import-realm"]
+  networks: [dataspace]
+  healthcheck:
+    # The Keycloak image has no curl: use bash /dev/tcp on the management port.
+    test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+    interval: 5s
+    timeout: 5s
+    retries: 90
+    start_period: 30s
+
+x-keycloak-env: &keycloak-env
+  KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_ADMIN_USER}
+  KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD}
+  KC_HEALTH_ENABLED: "true"
+  KC_HTTP_PORT: "8080"
+  # Keep memory low: four Keycloaks on one laptop.
+  JAVA_OPTS_KC_HEAP: "-Xms128m -Xmx384m"
+
+x-app: &app
+  build: ./app
+  image: localhost/tx-poc-app:latest
+  # Run a tiny init as PID 1. Python as PID 1 ignores the stop signal, so
+  # "compose down" would wait 10 s per container before killing it.
+  init: true
+
+x-depends-on-authority: &depends-on-authority
+  kc-authority: { condition: service_healthy }
+
+services:
+  # ---------------------------------------------------------------- Authority
+  kc-authority:
+    <<: *keycloak
+    environment:
+      <<: *keycloak-env
+      KC_HOSTNAME: http://kc-authority:8080
+      REGISTRY_READER_A_SECRET: ${REGISTRY_READER_A_SECRET}
+      REGISTRY_READER_B_SECRET: ${REGISTRY_READER_B_SECRET}
+      REGISTRY_READER_C_SECRET: ${REGISTRY_READER_C_SECRET}
+    volumes:
+      - ./realms/authority.json:/opt/keycloak/data/import/authority.json:ro,Z
+
+  # ---------------------------------------------------------------- Participant A
+  kc-a:
+    <<: *keycloak
+    environment:
+      <<: *keycloak-env
+      KC_HOSTNAME: http://kc-a:8080
+      DATASPACE_AUDIENCE: ${DATASPACE_AUDIENCE}
+      ALICE_PASSWORD: ${ALICE_PASSWORD}
+      ANNA_PASSWORD: ${ANNA_PASSWORD}
+      GATEWAY_A_SECRET: ${GATEWAY_A_SECRET}
+      TRUST_SYNC_A_SECRET: ${TRUST_SYNC_A_SECRET}
+    volumes:
+      - ./realms/a.json:/opt/keycloak/data/import/a.json:ro,Z
+
+  trust-sync-a:
+    <<: *app
+    command: ["python", "trust_sync.py"]
+    environment:
+      SELF_PARTICIPANT: a
+      LOCAL_KC_URL: http://kc-a:8080
+      LOCAL_REALM: a
+      GATEWAY_CLIENT_ID: gateway-a
+      TRUST_SYNC_SECRET: ${TRUST_SYNC_A_SECRET}
+      REGISTRY_CLIENT_ID: registry-reader-a
+      REGISTRY_READER_SECRET: ${REGISTRY_READER_A_SECRET}
+      DATASPACE_AUDIENCE: ${DATASPACE_AUDIENCE}
+      SYNC_INTERVAL: "5"
+    networks: [dataspace]
+    depends_on:
+      <<: *depends-on-authority
+      kc-a: { condition: service_healthy }
+
+  gateway-a:
+    <<: *app
+    command: ["python", "gateway.py"]
+    environment:
+      SELF_PARTICIPANT: a
+      SELF_ISSUER: http://kc-a:8080/realms/a
+      GATEWAY_CLIENT_ID: gateway-a
+      GATEWAY_SECRET: ${GATEWAY_A_SECRET}
+      REGISTRY_CLIENT_ID: registry-reader-a
+      REGISTRY_READER_SECRET: ${REGISTRY_READER_A_SECRET}
+      DATASPACE_AUDIENCE: ${DATASPACE_AUDIENCE}
+      UPSTREAM: http://service-a:8000
+      REGISTRY_TTL: "5"
+    networks: [dataspace, a-internal]
+    ports: ["127.0.0.1:8091:8080"]
+    depends_on:
+      <<: *depends-on-authority
+      kc-a: { condition: service_healthy }
+      service-a: { condition: service_started }
+
+  service-a:
+    <<: *app
+    command: ["python", "service.py"]
+    environment:
+      SERVICE_NAME: service-a
+    networks: [a-internal]
+
+  # ---------------------------------------------------------------- Participant B
+  kc-b:
+    <<: *keycloak
+    environment:
+      <<: *keycloak-env
+      KC_HOSTNAME: http://kc-b:8080
+      DATASPACE_AUDIENCE: ${DATASPACE_AUDIENCE}
+      BOB_PASSWORD: ${BOB_PASSWORD}
+      BEN_PASSWORD: ${BEN_PASSWORD}
+      GATEWAY_B_SECRET: ${GATEWAY_B_SECRET}
+      TRUST_SYNC_B_SECRET: ${TRUST_SYNC_B_SECRET}
+    volumes:
+      - ./realms/b.json:/opt/keycloak/data/import/b.json:ro,Z
+
+  trust-sync-b:
+    <<: *app
+    command: ["python", "trust_sync.py"]
+    environment:
+      SELF_PARTICIPANT: b
+      LOCAL_KC_URL: http://kc-b:8080
+      LOCAL_REALM: b
+      GATEWAY_CLIENT_ID: gateway-b
+      TRUST_SYNC_SECRET: ${TRUST_SYNC_B_SECRET}
+      REGISTRY_CLIENT_ID: registry-reader-b
+      REGISTRY_READER_SECRET: ${REGISTRY_READER_B_SECRET}
+      DATASPACE_AUDIENCE: ${DATASPACE_AUDIENCE}
+      SYNC_INTERVAL: "5"
+    networks: [dataspace]
+    depends_on:
+      <<: *depends-on-authority
+      kc-b: { condition: service_healthy }
+
+  gateway-b:
+    <<: *app
+    command: ["python", "gateway.py"]
+    environment:
+      SELF_PARTICIPANT: b
+      SELF_ISSUER: http://kc-b:8080/realms/b
+      GATEWAY_CLIENT_ID: gateway-b
+      GATEWAY_SECRET: ${GATEWAY_B_SECRET}
+      REGISTRY_CLIENT_ID: registry-reader-b
+      REGISTRY_READER_SECRET: ${REGISTRY_READER_B_SECRET}
+      DATASPACE_AUDIENCE: ${DATASPACE_AUDIENCE}
+      UPSTREAM: http://service-b:8000
+      REGISTRY_TTL: "5"
+    networks: [dataspace, b-internal]
+    ports: ["127.0.0.1:8092:8080"]
+    depends_on:
+      <<: *depends-on-authority
+      kc-b: { condition: service_healthy }
+      service-b: { condition: service_started }
+
+  service-b:
+    <<: *app
+    command: ["python", "service.py"]
+    environment:
+      SERVICE_NAME: service-b
+    networks: [b-internal]
+
+  # ---------------------------------------------------------------- Participant C (joins later)
+  kc-c:
+    <<: *keycloak
+    environment:
+      <<: *keycloak-env
+      KC_HOSTNAME: http://kc-c:8080
+      DATASPACE_AUDIENCE: ${DATASPACE_AUDIENCE}
+      CHLOE_PASSWORD: ${CHLOE_PASSWORD}
+      CARL_PASSWORD: ${CARL_PASSWORD}
+      GATEWAY_C_SECRET: ${GATEWAY_C_SECRET}
+      TRUST_SYNC_C_SECRET: ${TRUST_SYNC_C_SECRET}
+    volumes:
+      - ./realms/c.json:/opt/keycloak/data/import/c.json:ro,Z
+
+  trust-sync-c:
+    <<: *app
+    command: ["python", "trust_sync.py"]
+    environment:
+      SELF_PARTICIPANT: c
+      LOCAL_KC_URL: http://kc-c:8080
+      LOCAL_REALM: c
+      GATEWAY_CLIENT_ID: gateway-c
+      TRUST_SYNC_SECRET: ${TRUST_SYNC_C_SECRET}
+      REGISTRY_CLIENT_ID: registry-reader-c
+      REGISTRY_READER_SECRET: ${REGISTRY_READER_C_SECRET}
+      DATASPACE_AUDIENCE: ${DATASPACE_AUDIENCE}
+      SYNC_INTERVAL: "5"
+    networks: [dataspace]
+    depends_on:
+      <<: *depends-on-authority
+      kc-c: { condition: service_healthy }
+
+  gateway-c:
+    <<: *app
+    command: ["python", "gateway.py"]
+    environment:
+      SELF_PARTICIPANT: c
+      SELF_ISSUER: http://kc-c:8080/realms/c
+      GATEWAY_CLIENT_ID: gateway-c
+      GATEWAY_SECRET: ${GATEWAY_C_SECRET}
+      REGISTRY_CLIENT_ID: registry-reader-c
+      REGISTRY_READER_SECRET: ${REGISTRY_READER_C_SECRET}
+      DATASPACE_AUDIENCE: ${DATASPACE_AUDIENCE}
+      UPSTREAM: http://service-c:8000
+      REGISTRY_TTL: "5"
+    networks: [dataspace, c-internal]
+    ports: ["127.0.0.1:8093:8080"]
+    depends_on:
+      <<: *depends-on-authority
+      kc-c: { condition: service_healthy }
+      service-c: { condition: service_started }
+
+  service-c:
+    <<: *app
+    command: ["python", "service.py"]
+    environment:
+      SERVICE_NAME: service-c
+    networks: [c-internal]
+
+  # ---------------------------------------------------------------- Tests
+  tests:
+    <<: *app
+    command: ["python", "tests.py"]
+    environment:
+      KC_ADMIN_USER: ${KC_ADMIN_USER}
+      KC_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD}
+      DATASPACE_AUDIENCE: ${DATASPACE_AUDIENCE}
+      ALICE_PASSWORD: ${ALICE_PASSWORD}
+      ANNA_PASSWORD: ${ANNA_PASSWORD}
+      BOB_PASSWORD: ${BOB_PASSWORD}
+      BEN_PASSWORD: ${BEN_PASSWORD}
+      CHLOE_PASSWORD: ${CHLOE_PASSWORD}
+      CARL_PASSWORD: ${CARL_PASSWORD}
+    networks: [dataspace]
+    profiles: [tests]
+    depends_on:
+      gateway-a: { condition: service_started }
+      gateway-b: { condition: service_started }
+      gateway-c: { condition: service_started }
+      trust-sync-a: { condition: service_started }
+      trust-sync-b: { condition: service_started }
+      trust-sync-c: { condition: service_started }
+
+networks:
+  dataspace: {}
+  a-internal: { internal: true }
+  b-internal: { internal: true }
+  c-internal: { internal: true }

@@ -1,0 +1,132 @@
+{
+  "realm": "authority",
+  "enabled": true,
+  "organizationsEnabled": true,
+  "organizations": [
+    {
+      "name": "Participant A",
+      "alias": "a",
+      "enabled": true,
+      "description": "Dataspace participant A",
+      "domains": [
+        {
+          "name": "participant-a.test",
+          "verified": false
+        }
+      ],
+      "attributes": {
+        "issuer": [
+          "http://kc-a:8080/realms/a"
+        ],
+        "jwks_uri": [
+          "http://kc-a:8080/realms/a/protocol/openid-connect/certs"
+        ]
+      }
+    },
+    {
+      "name": "Participant B",
+      "alias": "b",
+      "enabled": true,
+      "description": "Dataspace participant B",
+      "domains": [
+        {
+          "name": "participant-b.test",
+          "verified": false
+        }
+      ],
+      "attributes": {
+        "issuer": [
+          "http://kc-b:8080/realms/b"
+        ],
+        "jwks_uri": [
+          "http://kc-b:8080/realms/b/protocol/openid-connect/certs"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "registry-reader-a",
+      "name": "Participant A reads the participant registry",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "${REGISTRY_READER_A_SECRET}",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": true,
+      "defaultClientScopes": [
+        "basic",
+        "roles",
+        "service_account",
+        "kc-admin-api"
+      ]
+    },
+    {
+      "clientId": "registry-reader-b",
+      "name": "Participant B reads the participant registry",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "${REGISTRY_READER_B_SECRET}",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": true,
+      "defaultClientScopes": [
+        "basic",
+        "roles",
+        "service_account",
+        "kc-admin-api"
+      ]
+    },
+    {
+      "clientId": "registry-reader-c",
+      "name": "Participant C reads the participant registry",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "${REGISTRY_READER_C_SECRET}",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": true,
+      "defaultClientScopes": [
+        "basic",
+        "roles",
+        "service_account",
+        "kc-admin-api"
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "service-account-registry-reader-a",
+      "enabled": true,
+      "serviceAccountClientId": "registry-reader-a",
+      "clientRoles": {
+        "realm-management": [
+          "view-organizations"
+        ]
+      }
+    },
+    {
+      "username": "service-account-registry-reader-b",
+      "enabled": true,
+      "serviceAccountClientId": "registry-reader-b",
+      "clientRoles": {
+        "realm-management": [
+          "view-organizations"
+        ]
+      }
+    },
+    {
+      "username": "service-account-registry-reader-c",
+      "enabled": true,
+      "serviceAccountClientId": "registry-reader-c",
+      "clientRoles": {
+        "realm-management": [
+          "view-organizations"
+        ]
+      }
+    }
+  ]
+}

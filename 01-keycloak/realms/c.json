@@ -1,0 +1,187 @@
+{
+  "realm": "c",
+  "enabled": true,
+  "accessTokenLifespan": 240,
+  "roles": {
+    "realm": [
+      {
+        "name": "catalog-reader",
+        "description": "May read the catalog"
+      },
+      {
+        "name": "orders-reader",
+        "description": "May read orders"
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "app-c",
+      "name": "Participant C application",
+      "description": "Public client. Password grant is enabled only so the tests can log in without a browser.",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "redirectUris": [
+        "http://localhost/*"
+      ],
+      "fullScopeAllowed": false,
+      "protocolMappers": [
+        {
+          "name": "audience-dataspace",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "${DATASPACE_AUDIENCE}",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "gateway-c",
+      "name": "Participant C auth gateway",
+      "description": "Confidential client. Trades tokens from other participants with the JWT Authorization Grant (local mode). Allowed identity providers and audiences are managed by trust-sync.",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "${GATEWAY_C_SECRET}",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": true,
+      "attributes": {
+        "oauth2.jwt.authorization.grant.enabled": "true"
+      }
+    },
+    {
+      "clientId": "trust-sync",
+      "name": "Applies the Authority's registry to this Keycloak",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "${TRUST_SYNC_C_SECRET}",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": true,
+      "defaultClientScopes": [
+        "basic",
+        "roles",
+        "service_account",
+        "kc-admin-api"
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "service-account-trust-sync",
+      "enabled": true,
+      "serviceAccountClientId": "trust-sync",
+      "clientRoles": {
+        "realm-management": [
+          "manage-identity-providers",
+          "manage-clients",
+          "view-clients"
+        ]
+      }
+    },
+    {
+      "id": "cccccccc-0000-4000-8000-000000000001",
+      "username": "chloe",
+      "email": "chloe@participant-c.test",
+      "emailVerified": true,
+      "firstName": "Chloe",
+      "lastName": "C",
+      "enabled": true,
+      "realmRoles": [
+        "catalog-reader",
+        "orders-reader"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${CHLOE_PASSWORD}",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "id": "cccccccc-0000-4000-8000-000000000002",
+      "username": "carl",
+      "email": "carl@participant-c.test",
+      "emailVerified": true,
+      "firstName": "Carl",
+      "lastName": "C",
+      "enabled": true,
+      "realmRoles": [
+        "catalog-reader",
+        "orders-reader"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${CARL_PASSWORD}",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "id": "cccccccc-0000-4000-8000-0000000000a1",
+      "username": "alice@a",
+      "email": "alice@participant-a.test",
+      "emailVerified": true,
+      "firstName": "Alice",
+      "lastName": "A",
+      "enabled": true,
+      "realmRoles": [
+        "orders-reader"
+      ],
+      "attributes": {
+        "home_participant": [
+          "a"
+        ]
+      },
+      "federatedIdentities": [
+        {
+          "identityProvider": "a",
+          "userId": "aaaaaaaa-0000-4000-8000-000000000001",
+          "userName": "alice"
+        }
+      ]
+    },
+    {
+      "id": "cccccccc-0000-4000-8000-0000000000b1",
+      "username": "bob@b",
+      "email": "bob@participant-b.test",
+      "emailVerified": true,
+      "firstName": "Bob",
+      "lastName": "B",
+      "enabled": true,
+      "realmRoles": [
+        "orders-reader"
+      ],
+      "attributes": {
+        "home_participant": [
+          "b"
+        ]
+      },
+      "federatedIdentities": [
+        {
+          "identityProvider": "b",
+          "userId": "bbbbbbbb-0000-4000-8000-000000000001",
+          "userName": "bob"
+        }
+      ]
+    }
+  ],
+  "scopeMappings": [
+    {
+      "client": "app-c",
+      "roles": [
+        "catalog-reader",
+        "orders-reader"
+      ]
+    }
+  ]
+}
