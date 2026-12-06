@@ -4,21 +4,22 @@ Implements [the common scenario](../docs/scenario.md) with Keycloak.
 Design and reasoning: [docs/keycloak.md](../docs/keycloak.md).
 
 - [C4 diagrams](docs/c4-diagrams.md) – container view and dynamic flows, editable in draw.io.
-- [Keycloak options compared](docs/grant-options.md) – why the JWT Authorization Grant, and what else exists.
+- [Keycloak options compared](docs/grant-options.md) – why identity chaining, and what else exists.
 
-**Keycloak version: 26.8.2** (latest stable on 2026-12-06).
-JWT Authorization Grant is a supported feature since 26.6, so no feature flag is needed.
+**Keycloak version: 26.8.2** (latest stable on 2026-12-06). Every feature used
+is supported (not preview), so no feature flag is needed.
 
 ## What runs
 
-Symmetric: every participant X (`a`, `b`, `c`) runs the same four containers.
+Symmetric: every participant X (`a`, `b`, `c`) runs the same five containers.
 
 | Container | What it is |
 |-----------|------------|
-| `kc-authority` | Authority. Registry of participants = Keycloak **Organizations** in realm `authority` (attributes `issuer`, `jwks_uri`; `enabled` = member or not). One registry client per participant. |
-| `kc-X` | Participant X's Keycloak, realm `X`. A linked and an unlinked user, local records for the linked users of the others, clients `app-X`, `gateway-X`, `trust-sync`. |
-| `trust-sync-X` | Generic agent. Reads the registry and creates / enables / disables an identity provider in `kc-X` for every other participant. |
-| `gateway-X` | Auth gateway in front of `service-X`. `/catalog` = remote mode, `/orders` = local mode. Port `127.0.0.1:8091` (a), `8092` (b), `8093` (c). |
+| `kc-authority` | Authority. Registry of participants = Keycloak **Organizations** in realm `authority` (attributes `issuer`, `jwks_uri`, `gateway_url`; `enabled` = member or not). One registry client per participant. |
+| `kc-X` | Participant X's Keycloak, realm `X`. A linked and an unlinked user, local records for the linked users of the others, clients `app-X`, `egress-X`, `gateway-X`, `trust-sync`. |
+| `trust-sync-X` | Generic agent. Reads the registry. Inbound: an identity provider in `kc-X` per other participant. Outbound: a target client per participant, so `egress-X` can aim tokens at it. |
+| `egress-X` | The way **out**. X's users call `http://egress-X:8080/<target>/<path>`. It exchanges the user's token for a token valid **only at the target, only once, only with its own key** (DPoP), then calls the target's gateway. Listens only on `X-users`. |
+| `gateway-X` | The way **in**, in front of `service-X`. Checks the DPoP proof, the audience, one-time use and the registry. `/catalog` = remote mode, `/orders` = local mode. Port `127.0.0.1:8091` (a), `8092` (b), `8093` (c). |
 | `service-X` | Dummy API on the internal network `X-internal`. Echoes the identity it received. |
 
 Users: `alice` (A), `bob` (B) and `chloe` (C) are **linked**: the other
@@ -30,9 +31,20 @@ during the tests (T12) and leaves again at the end.
 
 Each container gets **only its own variables** from `.env` (see `compose.yaml`).
 
+## How a call works (alice at A → B's `/orders`)
+
+1. alice logs in at kc-a with app-a. Her token is for `egress-a` only.
+2. app-a calls `egress-a/b/orders` with that token.
+3. egress-a exchanges it at kc-a (RFC 8693) with a DPoP proof. It gets a token
+   with `aud` = kc-b's issuer only, bound to egress-a's key.
+4. egress-a calls `gateway-b/orders` with that token and a fresh DPoP proof.
+5. gateway-b checks issuer (registry), signature, audience, proof, one-time use.
+   In local mode it trades the token at kc-b (RFC 7523, once) for B's roles.
+6. service-b gets alice's identity and B's roles.
+
 ## Run
 
-Needs Docker with Compose, or Podman with `podman compose`, and about 2.5 GB of free memory
+Needs Docker with Compose, or Podman with `podman compose`, and about 3 GB of free memory
 (four Keycloaks, each limited to a 384 MB heap).
 
 ```bash
@@ -41,7 +53,7 @@ Needs Docker with Compose, or Podman with `podman compose`, and about 2.5 GB of 
 
 The first start takes a few minutes: four Keycloaks import their realms.
 The script copies `.env.example` to `.env` if needed, starts the stack, runs
-the tests in a container on the same network, and exits non-zero on failure.
+the tests in a container on the same networks, and exits non-zero on failure.
 The stack keeps running so you can run the tests again:
 
 ```bash
@@ -60,12 +72,14 @@ docker compose --profile tests down -v
 
 Pair tests (T3–T6) run for every ordered pair: a→b and b→a, then, after C
 joins, a→c, b→c, c→a, c→b. See [docs/scenario.md](../docs/scenario.md).
+Every user call goes through the home egress. For the replay tests the test
+script also plays egress-a (it gets real bound tokens) and then an attacker.
 
-Result of a clean run on 2026-12-06 (all containers recreated): **45/45 checks pass**.
+Result of a clean run on 2026-12-07 (all containers recreated): **52/52 checks pass**.
 
 | ID | What | Runs for | Result |
 |----|------|----------|--------|
-| T1 | every user gets a token with home issuer and dataspace audience | 6 users | pass |
+| T1 | every user gets a token with home issuer, aimed at the home egress only | 6 users | pass |
 | T2 | each service is not reachable without its gateway | a, b, c | pass |
 | T3 | unlinked user → target `/catalog` (remote) = 200 | 6 pairs | pass |
 | T4 | unlinked user → target `/orders` (local) = 403 | 6 pairs | pass |
@@ -76,7 +90,14 @@ Result of a clean run on 2026-12-06 (all containers recreated): **45/45 checks p
 | T9 | Authority disables A → A's users 401 at B and C; B ↔ C still 200 | – | pass |
 | T10 | B disables alice@a → B `/orders` 403, B `/catalog` 200, C `/orders` 200 | – | pass |
 | T11 | tampered, wrong-key, expired tokens → 401 | b, c | pass |
-| T12 | C registered only at the Authority → before 401; after, every trust-sync set up trust by itself | – | pass |
+| T12 | C registered only at the Authority → before 401 / 403; after, every trust-sync set up trust by itself | – | pass |
+| T13 | token aimed at B, replayed at C → 401 (works at B) | – | pass |
+| T14 | bound token without proof, or as Bearer → 401 | – | pass |
+| T15 | captured request sent again → first 200, replay 401 | – | pass |
+| T16 | same token, new proof → first 200, second 401 | – | pass |
+| T17 | stolen bound token, proof by another key → 401 | – | pass |
+| T18 | user's login token sent to another gateway → 401 | – | pass |
+| T19 | egress-a not reachable from the dataspace network | – | pass |
 
 A full run takes several minutes on a laptop: four Keycloaks start, and the
 tests wait for registry changes to propagate (about 12 s each time).
@@ -86,16 +107,17 @@ so they can run again on the same stack.
 
 ## How a new participant joins (T12)
 
-1. The Authority creates an Organization with the participant's `issuer` and `jwks_uri`.
+1. The Authority creates an Organization with the participant's `issuer`,
+   `jwks_uri` and `gateway_url`.
 2. That's it. Within one sync interval:
-   - every gateway trusts the new issuer (it reads the registry, cached 5 s),
-   - every participant's `trust-sync` creates the identity provider and adds it
-     to its gateway client, so local mode works too (once a local record exists).
+   - every gateway trusts the new issuer (it reads the registry, cached 5 s);
+   - every egress can send to it (registry), and every `trust-sync` creates the
+     target client for it, so the home Keycloak can aim tokens at it;
+   - every `trust-sync` creates the identity provider and adds it to its
+     gateway client, so local mode works too (once a local record exists).
 
-The new participant runs the same generic `trust-sync` and gateway, pointed at
-the Authority. It configures nothing per peer. User tokens carry one
-**dataspace-wide audience** (`DATASPACE_AUDIENCE`), so the home IdP needs no
-per-peer audience either.
+The new participant runs the same generic `trust-sync`, egress and gateway,
+pointed at the Authority. It configures nothing per peer.
 
 ## Things learned while building
 
@@ -108,21 +130,32 @@ per-peer audience either.
     `jwtAuthorizationGrantMaxAllowedAssertionExpiration`, `jwtAuthorizationGrantAllowedClockSkew`.
   - Client attributes `oauth2.jwt.authorization.grant.enabled`,
     `oauth2.jwt.authorization.grant.idp` (aliases joined by `##`),
-    `oauth2.jwt.authorization.grant.audience` (JSON list of `{"key": idpAlias, "value": audience}`).
+    `standard.token.exchange.enabled`, `dpop.bound.access.tokens`.
+- **Client admins may not create protocol mappers by default.** Without
+  `manage-realm`, Keycloak only allows the mapper types listed in the realm
+  attribute `allowedProtocolMapperTypesForClientAdministrators` (empty by default;
+  found in the 26.8.2 code). Each participant realm lists `oidc-audience-mapper`
+  only, so `trust-sync` can add audience mappers without getting `manage-realm`.
+- **Token exchange aims only at clients of the same realm.** So kc-a holds a
+  client per target, with the target's **issuer URL as client id**. The
+  exchanged token then has `aud` = kc-b's issuer, which kc-b's JWT grant accepts
+  by default.
+- **Token exchange needs a confidential client.** Public clients (app-a) cannot
+  do it: hence the egress.
+- **kc-b does not check DPoP on a JWT grant assertion.** It accepted a
+  DPoP-bound token without a proof. The gateway must check the proof first.
 - **Linked users can be imported before the IdP exists:** `federatedIdentities`
   in `a.json` and `b.json` point to IdP `c`, which `trust-sync` creates only when C joins. It works.
-- **One audience only:** `app-X` has `fullScopeAllowed: false`. Otherwise Keycloak
-  adds the `account` audience and the JWT grant rejects the token (it accepts exactly one).
-  The realm roles `catalog-reader` and `orders-reader` are then mapped to `app-X`
-  explicitly (`scopeMappings`), or own users lose their roles (found by T7).
-- **Assertion reuse is allowed** on each IdP, so the gateway can send the same
-  user token on every call. Only the confidential `gateway-X` client can use the
-  grant, which limits the risk. Alternative: cache the B token per assertion.
+- **One audience only:** `app-X` and `egress-X` have `fullScopeAllowed: false`.
+  Otherwise Keycloak adds the `account` audience. The realm roles are mapped
+  to them explicitly (`scopeMappings`), or own users lose their roles.
 
 ## Test-only shortcuts (do not copy to production)
 
 - Password grant on `app-a`, `app-b`, `app-c` (no browser in tests).
 - HTTP, no TLS. Dev mode Keycloak with H2 database.
 - Secrets in `.env.example`.
-- `trust-sync` and gateway read the registry through the Admin API with a
+- `trust-sync`, egress and gateway read the registry through the Admin API with a
   service account. A real Authority would publish a signed, public list instead.
+- One-time memory (DPoP proof and token ids) is in memory, per gateway instance.
+- The egress DPoP key is created at start and kept in memory (no HSM, no rotation).

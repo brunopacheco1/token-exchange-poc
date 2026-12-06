@@ -1,16 +1,25 @@
-"""gateway: the authentication and authorization layer in front of one
-participant's service (gateway-a in front of service-a, ...). Configured only
-by environment variables: the same code runs at every participant.
+"""gateway: the way IN to one participant (gateway-a in front of service-a, ...).
+The authentication and authorization layer. Configured only by environment
+variables: the same code runs at every participant.
+
+Every caller is an egress gateway (its own participant's, or another one's):
+
+    GET http://gateway-b:8080/<path>
+    Authorization: DPoP <token>       DPoP: <proof>
 
 Routes (see ROUTES):
   /catalog -> REMOTE mode: trust the home participant's token and claims.
   /orders  -> LOCAL mode:  also require a local account here (JWT Authorization Grant at own Keycloak).
 
-Order of checks for every request:
-  1. Bearer token present.
+Checks, in order. Any failure is 401 (403 for authorization):
+  1. A DPoP-bound token and a DPoP proof. Plain bearer tokens are refused.
   2. Issuer is this participant itself, or an ENABLED participant in the Authority's registry.
-  3. Signature (issuer's JWKS), expiry, audience.
-  4. Mode-specific authorization.
+  3. Signature (issuer's JWKS), expiry, and audience = exactly this participant's issuer.
+     A token aimed at another participant is refused here.
+  4. The proof: signed by the key the token is bound to (cnf.jkt), for this method
+     and URL, for this token (ath), recent, and never seen before.
+  5. The token itself is used once only. The egress gets a new one for every call.
+  6. Mode-specific authorization.
 Then the request is forwarded to the local service with identity headers.
 """
 
@@ -21,16 +30,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import jwt
 import requests
 
+import dpop
 from registry import CachedRegistry
 
 SELF_PARTICIPANT = os.environ["SELF_PARTICIPANT"]
 SELF_ISSUER = os.environ["SELF_ISSUER"]
+SELF_URL = os.environ["SELF_URL"]  # the URL callers use for this gateway (DPoP htu)
 TOKEN_ENDPOINT = f"{SELF_ISSUER}/protocol/openid-connect/token"
 GATEWAY_CLIENT_ID = os.environ["GATEWAY_CLIENT_ID"]
 GATEWAY_SECRET = os.environ["GATEWAY_SECRET"]
 UPSTREAM = os.environ["UPSTREAM"]
 REGISTRY_TTL = float(os.environ.get("REGISTRY_TTL", "5"))
-DATASPACE_AUDIENCE = os.environ["DATASPACE_AUDIENCE"]
 
 # Use case -> trust mode, and the role needed when the user is known locally.
 ROUTES = {
@@ -39,6 +49,7 @@ ROUTES = {
 }
 
 registry = CachedRegistry(ttl=REGISTRY_TTL)
+seen = dpop.OneTimeIds()  # proof ids and token ids already used
 _jwks_clients: dict[str, jwt.PyJWKClient] = {}
 
 
@@ -49,20 +60,25 @@ class Deny(Exception):
         self.reason = reason
 
 
-def verify(token: str, jwks_uri: str, issuer: str, audience: str) -> dict:
+def verify(token: str, jwks_uri: str, issuer: str, audience: str | None) -> dict:
     client = _jwks_clients.setdefault(jwks_uri, jwt.PyJWKClient(jwks_uri, cache_keys=True))
     try:
         key = client.get_signing_key_from_jwt(token).key
-        return jwt.decode(
+        claims = jwt.decode(
             token, key, algorithms=["RS256", "ES256", "PS256"], issuer=issuer, audience=audience,
             options={"require": ["exp", "iat", "iss", "sub"], "verify_aud": audience is not None},
         )
     except jwt.PyJWTError as e:
         raise Deny(401, f"invalid token: {e}")
+    # PyJWT accepts a list that CONTAINS the audience. We want this participant only.
+    if audience is not None and claims.get("aud") not in (audience, [audience]):
+        raise Deny(401, f"token is not aimed at this participant only: aud={claims.get('aud')}")
+    return claims
 
 
 def local_grant(assertion: str) -> dict:
-    """LOCAL mode: trade the foreign token for a token of our own Keycloak (RFC 7523)."""
+    """LOCAL mode: trade the foreign token for a token of our own Keycloak (RFC 7523).
+    Keycloak accepts each assertion once (no reuse)."""
     r = requests.post(
         TOKEN_ENDPOINT,
         data={
@@ -71,7 +87,7 @@ def local_grant(assertion: str) -> dict:
             "client_id": GATEWAY_CLIENT_ID,
             "client_secret": GATEWAY_SECRET,
         },
-        timeout=10,
+        timeout=30,
     )
     if r.status_code != 200:
         # Typical: no local account linked, or the local account is disabled.
@@ -83,34 +99,59 @@ def local_grant(assertion: str) -> dict:
     return claims
 
 
-def authorize(path: str, token: str) -> dict:
+def authenticate(path: str, authorization: str, proof: str | None) -> tuple[dict, dict | None, str]:
+    """Steps 1-5. Returns (claims, participant or None for own users, token)."""
+    if not authorization.startswith("DPoP "):
+        raise Deny(401, "a DPoP-bound token is required (Authorization: DPoP ...)")
+    if not proof:
+        raise Deny(401, "missing DPoP proof")
+    token = authorization[len("DPoP "):]
+
+    try:
+        issuer = jwt.decode(token, options={"verify_signature": False}).get("iss", "")
+    except jwt.PyJWTError:
+        raise Deny(401, "malformed token")
+    if issuer == SELF_ISSUER:
+        participant, jwks_uri = None, f"{SELF_ISSUER}/protocol/openid-connect/certs"
+    else:
+        participant = registry.participant_for_issuer(issuer)
+        if participant is None:
+            raise Deny(401, f"issuer not an active participant: {issuer}")
+        jwks_uri = participant["jwks_uri"]
+
+    claims = verify(token, jwks_uri, issuer, SELF_ISSUER)
+
+    jkt = (claims.get("cnf") or {}).get("jkt")
+    if not jkt:
+        raise Deny(401, "token is not DPoP-bound")
+    try:
+        proof_jkt = dpop.verify_proof(proof, "GET", f"{SELF_URL}{path}", token, seen)
+    except dpop.InvalidProof as e:
+        raise Deny(401, f"invalid DPoP proof: {e}")
+    if proof_jkt != jkt:
+        raise Deny(401, "DPoP proof signed by another key than the token is bound to")
+
+    if not claims.get("jti") or not seen.use("token:" + claims["jti"], claims["exp"]):
+        raise Deny(401, "token already used (one token per request)")
+    return claims, participant, token
+
+
+def authorize(path: str, authorization: str, proof: str | None) -> dict:
     route = ROUTES.get(path)
     if route is None:
         raise Deny(404, "unknown route")
+    claims, participant, token = authenticate(path, authorization, proof)
 
-    try:
-        unverified = jwt.decode(token, options={"verify_signature": False})
-    except jwt.PyJWTError:
-        raise Deny(401, "malformed token")
-    issuer = unverified.get("iss", "")
-
-    # This participant's own users: token from its own Keycloak, roles decide.
-    if issuer == SELF_ISSUER:
-        claims = verify(token, f"{SELF_ISSUER}/protocol/openid-connect/certs", SELF_ISSUER, DATASPACE_AUDIENCE)
+    # This participant's own users: roles from its own Keycloak decide.
+    if participant is None:
         roles = claims.get("realm_access", {}).get("roles", [])
         if route["local_role"] not in roles:
             raise Deny(403, f"missing role {route['local_role']}")
         return {"user": claims.get("preferred_username"), "home": SELF_PARTICIPANT, "mode": "local-user", "roles": roles}
 
-    # Users of other participants: the registry decides if their IdP is trusted.
-    participant = registry.participant_for_issuer(issuer)
-    if participant is None:
-        raise Deny(401, f"issuer not an active participant: {issuer}")
-    claims = verify(token, participant["jwks_uri"], participant["issuer"], DATASPACE_AUDIENCE)
     identity = {"user": claims.get("preferred_username") or claims["sub"], "home": participant["id"]}
-
     if route["mode"] == "remote":
-        # Any user of an active participant. Rules on A's claims could go here.
+        # Any user of an active participant. Rules on the home participant's claims could go here.
         return {**identity, "mode": "remote", "roles": []}
 
     local = local_grant(token)
@@ -122,13 +163,10 @@ def authorize(path: str, token: str) -> dict:
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        auth = self.headers.get("Authorization", "")
         if self.path == "/health":
             return self._send(200, {"status": "up"})
         try:
-            if not auth.startswith("Bearer "):
-                raise Deny(401, "missing bearer token")
-            ctx = authorize(self.path, auth[len("Bearer "):])
+            ctx = authorize(self.path, self.headers.get("Authorization", ""), self.headers.get("DPoP"))
         except Deny as d:
             return self._send(d.status, {"error": d.reason})
         except requests.RequestException as e:

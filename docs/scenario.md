@@ -10,11 +10,12 @@ Three participants with the **same setup**. Every participant is both a home
 | Actor | Role |
 |-------|------|
 | **Authority** | Runs the dataspace. Decides who is a participant. Root of trust. |
-| **Participant A, B, C** | Each has its own identity provider (IdP), a business service, an auth **gateway** in front of it, and a **trust-sync** agent. |
+| **Participant A, B, C** | Each has its own identity provider (IdP), a business service, an **egress** (the way out), an auth **gateway** in front of the service (the way in), and a **trust-sync** agent. |
 | **alice (A), bob (B), chloe (C)** | "Linked" users: the **other** participants have a local record for them, with a local role. |
 | **anna (A), ben (B), carl (C)** | "Unlinked" users: no other participant knows them. |
-| **app-X** | Client application of participant X that its users use to call other participants. |
-| **gateway-X** | X's auth gateway in front of service-X. Does all authn/authz for X. |
+| **app-X** | Client application of participant X. Its users log in with it. |
+| **egress-X** | X's way out. X's users call other participants only through it. Turns the user's token into a token for **one** target, bound to its own key. |
+| **gateway-X** | X's way in: auth gateway in front of service-X. Does all authn/authz for X. |
 
 At the start A and B are members. **C runs but is not a member yet**: it joins
 during the tests (trust anchoring).
@@ -24,7 +25,9 @@ The story below uses A → B as the example. It holds for **every pair**.
 ## Story
 
 1. alice or anna logs in at **A's IdP**. Only A knows their passwords.
-2. Through app-a, they call **service-b**, via **gateway-b**.
+2. Through app-a, they call **service-b**: app-a → **egress-a** → **gateway-b** → service-b.
+   egress-a gets a token from A's IdP that is valid **only at B**, only once,
+   and only together with egress-a's private key.
 3. B trusts the user **because A vouches for them** and **A is a participant**
    (the Authority says so).
 4. Then, depending on the **use case** (the endpoint called), B applies one of
@@ -53,6 +56,18 @@ new decision: it breaks "only A knows the password".)
 - In local mode, B can block a single user of A (disable the local record)
   without involving A.
 
+## No token replay
+
+A token must not work anywhere it was not meant for, nor twice:
+
+- A token sent to B is **aimed at B only**. B (or anyone who sees it) cannot use it at C.
+- A token is **bound to the sender's key** (proof of possession). A stolen token
+  is useless without the private key.
+- Every request carries a **one-time proof**. A captured request cannot be sent again.
+- A token is **used once**. The sender gets a new one for every request.
+- The user's own login token is valid **only at the home participant's egress**.
+  If it leaks, it is useless at other participants.
+
 ## Trust anchoring (adding a participant)
 
 When a new participant C joins, **only the Authority** registers it. C must not
@@ -62,13 +77,14 @@ C by hand. Every participant gets trust in the others from the Authority
 
 ## Tests (each PoC must automate these)
 
-"Home → target" means: a user of the home participant calls the target's gateway.
+"Home → target" means: a user of the home participant calls the target, through
+the home's egress and the target's gateway.
 Pair tests (T3–T6) run for **every ordered pair**: A→B, B→A, and after C joins
 A→C, B→C, C→A, C→B.
 
 | ID  | Who | Call | Expected |
 |-----|-----|------|----------|
-| T1  | every user | Gets a token from their home IdP | Token with the home issuer and the dataspace audience |
+| T1  | every user | Gets a token from their home IdP | Token with the home issuer, valid only at the home egress |
 | T2  | – | Calls each service directly, skipping its gateway | Not reachable |
 | T3  | unlinked user (anna, ben, carl) | Target's `/catalog` (remote) | 200 |
 | T4  | unlinked user | Target's `/orders` (local) | 403 – target does not know them |
@@ -79,7 +95,14 @@ A→C, B→C, C→A, C→B.
 | T9  | users of A | Authority disables A, then calls to B and C | 401 everywhere; B ↔ C still works |
 | T10 | alice | B disables alice's local record | B `/orders` 403; B `/catalog` still 200 *; C `/orders` still 200 |
 | T11 | – | Expired, tampered or wrong-key token | 401 |
-| T12 | users of C | C registered **only** at the Authority | Before: 401 at A and B. After: every trust-sync has set up trust by itself, and all C pairs pass T3–T6 |
+| T12 | users of C | C registered **only** at the Authority | Before: 401 at A and B, and A and B cannot send to C. After: every trust-sync has set up trust by itself, and all C pairs pass T3–T6 |
+| T13 | attacker | Token aimed at B, sent to C | 401 (and it works at B) |
+| T14 | attacker | Stolen bound token without a proof, or as a plain bearer token | 401 |
+| T15 | attacker | Captured request (token + proof) sent again | First 200, replay 401 |
+| T16 | attacker | Same token again, with a new valid proof | First 200, second 401 |
+| T17 | attacker | Stolen bound token, proof signed with another key | 401 |
+| T18 | attacker | User's own login token sent to another participant | 401 |
+| T19 | outsider | Calls A's egress from the dataspace network | Not reachable |
 
 \* T10 shows the difference between the modes on purpose, and that a local block
 is local: other participants are not affected. If B wants a local
@@ -104,6 +127,8 @@ too. Open question below.
 | 2026-12-06 | B supports **both** trust modes at the same time, chosen **per use case** (endpoint). Replaces "B stays stateless". |
 | 2026-12-06 | A new participant registers **only at the Authority**. Trust with peers is derived from it automatically (T12). |
 | 2026-12-06 | **Symmetric setup**: A, B and C each run an IdP, trust-sync, gateway and service. Tests run for every pair. |
+| 2026-12-06 | **No token replay** (see above). Replaces the dataspace-wide audience, which let a token be replayed at any participant. |
+| 2026-12-06 | Each participant has a separate **egress** (way out) and **gateway** (way in). Kept apart: they face different sides and hold different secrets. |
 
 ## Open questions
 

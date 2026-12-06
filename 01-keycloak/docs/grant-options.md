@@ -9,8 +9,9 @@ alice has a token from **kc-a**. **kc-b** only issues tokens about its own users
 Something must turn "A says this is alice" into "B accepts alice". Each option
 below does that step differently.
 
-None of these options matter in **remote mode**: there `gateway-b` checks A's
-token itself and kc-b is not involved. They only matter for **local mode**.
+At B, these options matter only for **local mode**: in remote mode `gateway-b`
+checks the token itself. At A, option 4 is used for **both** modes: it is what
+makes the token valid at B only.
 
 ## Summary
 
@@ -18,13 +19,14 @@ token itself and kc-b is not involved. They only matter for **local mode**.
 |---|---|---|---|---|---|
 | 1. Token Exchange V1 | Yes | Deprecated preview | – | Yes | Avoid |
 | 2. Token Exchange V2 | No (same realm only) | Supported | – | – | Only as part of 4 |
-| **3. JWT Authorization Grant** | **Yes** | **Supported** | No (dataspace-wide) | Yes | **In use** |
-| 4. Identity Chaining (2 + 3) | Yes | B side supported; A side by workaround | **Yes** | Yes, if A also syncs | Best next step |
+| 3. JWT Authorization Grant alone | Yes | Supported | No (dataspace-wide) | Yes | Replaced by 4 (replay risk) |
+| **4. Identity Chaining (2 + 3)** + DPoP | **Yes** | **Supported** (A side via one target client per participant) | **Yes** | **Yes** (`trust-sync` at A creates the targets) | **In use** |
 | 5. ID-JAG | Yes | B side experimental; A side missing | Yes | Weak (`client_id` at B) | Watch, not now |
 
-**Recommendation:** keep option 3 as the baseline. Add option 4 as a variant to
-remove the replay risk, after testing that kc-a can produce the grant. Revisit
-option 5 when Keycloak can issue ID-JAGs.
+**Decision:** option 4, with DPoP and one-time tokens (no token replay; see
+[keycloak.md](../../docs/keycloak.md), D11). Option 3 alone was the first build;
+its dataspace-wide audience let a token be replayed at any participant.
+Revisit option 5 when Keycloak can issue ID-JAGs.
 
 ---
 
@@ -56,16 +58,15 @@ token for another one, for example with another audience or fewer scopes.
 **Status in 26.8.2:** fully supported, on by default.
 
 **Fit:** it **cannot accept a token from another Keycloak**, so on its own it
-cannot cross from A to B. It is useful as **step 1 of option 4**, at A's side.
-**Not used today.**
+cannot cross from A to B. It is **step 1 of option 4**, at A's side: **in use**.
 
-## 3. JWT Authorization Grant (RFC 7523) – used by this PoC
+## 3. JWT Authorization Grant (RFC 7523) – step 2 of option 4
 
 **What it is:** a standard OAuth grant: "here is a signed JWT from an issuer you
 trust; give me an access token for its subject". Keycloak's official
 replacement for option 1.
 
-**Flow (as built):**
+**Flow (first build, alone):**
 1. alice logs in at kc-a and gets `T_A` (audience `urn:dataspace:poc`).
 2. gateway-b sends `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`,
    `assertion=T_A` to kc-b, authenticated as the confidential client `gateway-b`.
@@ -82,10 +83,11 @@ replacement for option 1.
 - ✅ Supported and standard.
 - ✅ Works with trust anchoring: `trust-sync` creates the identity providers from the registry.
 - ⚠️ Needs a pre-linked local user. Fine for local mode: that is its purpose.
-- ⚠️ The **dataspace-wide audience** means alice's token is accepted at every
-  participant, not only at B (replay risk; see [keycloak.md](../../docs/keycloak.md), trade-off 1).
+- ❌ Alone, it needs one audience that every participant accepts (the
+  **dataspace-wide audience**). Then alice's token is accepted at every
+  participant, not only at B: **replay risk**. That is why option 4 replaced it.
 
-## 4. IETF Identity Chaining across domains (RFC 8693 at A, then RFC 7523 at B)
+## 4. IETF Identity Chaining across domains (RFC 8693 at A, then RFC 7523 at B) – used by this PoC
 
 **What it is:** an IETF draft
 ([draft-ietf-oauth-identity-chaining](https://datatracker.ietf.org/doc/draft-ietf-oauth-identity-chaining/),
@@ -102,22 +104,29 @@ grant aimed at exactly one target**.
 4. That grant goes to **kc-b** with `grant_type=...:jwt-bearer` (option 3).
 5. kc-b returns `T_B`.
 
-**Difference from what we have:** step 2 is new. A decides, per request, which
-participant the token is for.
+**As built:** step 2 is done by **egress-a** (a confidential client; Keycloak
+refuses token exchange from public clients). Two additions:
+- **DPoP** (RFC 9449): egress-a sends a DPoP proof with the exchange, so the
+  grant is bound to egress-a's key. A stolen grant is useless.
+- **One-time use**: every grant is used once (gateway-b remembers its `jti`;
+  kc-b has assertion reuse off). egress-a gets a new grant per request.
+- The grant expires with alice's token at the latest (Keycloak caps it), not 60 s.
 
-**Status in Keycloak:**
-- Step 4 (B's side) is option 3: supported.
-- Step 2 (A's side) is the open point. V2 token exchange only issues tokens for
-  **clients in the same realm**. To make kc-a produce `aud` = kc-b, kc-a needs
-  one client per target participant. `trust-sync` at A could create those from
-  the registry. **Not verified end to end yet.**
+**Status in Keycloak 26.8.2 (tested):**
+- Step 4 (B's side) is option 3: supported. kc-b's default audience check
+  (its own issuer) accepts the grant; no setting needed at B.
+- Step 2 (A's side): V2 token exchange only aims tokens at **clients in the same
+  realm**. So kc-a has one client per target participant, whose client id is the
+  target's issuer URL. `trust-sync-a` creates them from the registry, plus an
+  audience mapper per target on `egress-a`. The result has **only** that audience.
+- kc-b does **not** check the DPoP binding of the assertion (it accepted it
+  without a proof). gateway-b checks the proof before calling kc-b.
 
 **Fit:**
-- ✅ Removes the dataspace-wide audience: a token for B cannot be replayed at C.
-- ✅ Still fits trust anchoring, if `trust-sync` also runs at A and creates the
-  per-target entries.
-- ⚠️ One more call per request, and more moving parts at A.
-- ⚠️ A's side relies on a workaround, not a dedicated Keycloak feature.
+- ✅ Removes the dataspace-wide audience: a token for B cannot be replayed at C (T13).
+- ✅ Fits trust anchoring: `trust-sync` creates the per-target entries.
+- ⚠️ One more call per request, and more moving parts at A (an egress).
+- ⚠️ A's side relies on a workaround (target clients), not a dedicated Keycloak feature.
 
 ## 5. ID-JAG – Identity Assertion JWT Authorization Grant
 

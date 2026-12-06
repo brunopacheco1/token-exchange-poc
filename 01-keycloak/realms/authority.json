@@ -20,6 +20,9 @@
         ],
         "jwks_uri": [
           "http://kc-a:8080/realms/a/protocol/openid-connect/certs"
+        ],
+        "gateway_url": [
+          "http://gateway-a:8080"
         ]
       }
     },
@@ -40,6 +43,9 @@
         ],
         "jwks_uri": [
           "http://kc-b:8080/realms/b/protocol/openid-connect/certs"
+        ],
+        "gateway_url": [
+          "http://gateway-b:8080"
         ]
       }
     }

@@ -1,13 +1,19 @@
-"""Automated tests T1-T12 from docs/scenario.md, for every pair of participants.
+"""Automated tests T1-T19 from docs/scenario.md, for every pair of participants.
 
 Participants a, b, c. Each has:
   - a LINKED user (alice, bob, chloe): has a local record at the other participants,
   - an UNLINKED user (anna, ben, carl): has none,
-  - a gateway with /catalog (remote mode) and /orders (local mode).
+  - an egress (the way out) and a gateway with /catalog (remote) and /orders (local).
+
+Users always call through their own egress:  GET http://egress-<home>:8080/<target>/<path>.
 
 At start a and b are members. c runs but is not in the registry: it joins in T12.
 Runs inside the compose network, so it sees the same hostnames (and token
-issuers) as the services. Exits non-zero if any test fails.
+issuers) as the services. It is on every X-users network (it plays the users)
+and on the dataspace network (it plays an outsider). Exits non-zero if any test fails.
+
+For the replay tests (T11, T13-T18) the tests also play egress-a: they get real
+DPoP-bound tokens, then try to misuse them the way an attacker would.
 
 Changes made during the tests are reverted at the end, so the tests can run again.
 """
@@ -23,14 +29,22 @@ import jwt
 import requests
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+import dpop
+
 PARTICIPANTS = ["a", "b", "c"]
 LINKED = {"a": "alice", "b": "bob", "c": "chloe"}
 UNLINKED = {"a": "anna", "b": "ben", "c": "carl"}
 KC = {p: f"http://kc-{p}:8080" for p in PARTICIPANTS} | {"authority": "http://kc-authority:8080"}
+ISSUER = {p: f"{KC[p]}/realms/{p}" for p in PARTICIPANTS}
 GW = {p: f"http://gateway-{p}:8080" for p in PARTICIPANTS}
-AUD = os.environ["DATASPACE_AUDIENCE"]
+# Each egress listens only on its X-users network. By name, "egress-a" could resolve
+# to its dataspace address (the tests are on both networks), so use the fixed IPs
+# from compose.yaml.
+EGRESS = {p: f"http://10.201.{n}.10:8080" for n, p in enumerate(PARTICIPANTS, start=1)}
+EGRESS_A_ON_DATASPACE = "http://10.201.0.201:8080"
 ADMIN_USER = os.environ["KC_ADMIN_USER"]
 ADMIN_PW = os.environ["KC_ADMIN_PASSWORD"]
+EGRESS_A_SECRET = os.environ["EGRESS_A_SECRET"]
 PROPAGATION_WAIT = float(os.environ.get("PROPAGATION_WAIT", "12"))  # > registry TTL + sync interval
 
 results: list[tuple[str, str, bool, str]] = []
@@ -69,23 +83,61 @@ def admin(kc: str) -> requests.Session:
     return s
 
 
-def call(p: str, path: str, token: str) -> requests.Response:
-    return requests.get(f"{GW[p]}{path}", headers={"Authorization": f"Bearer {token}"}, timeout=30)
+def call(home: str, target: str, path: str, token: str) -> requests.Response:
+    """What a user does: call `target` through the home participant's egress."""
+    return requests.get(f"{EGRESS[home]}/{target}{path}", headers={"Authorization": f"Bearer {token}"}, timeout=60)
 
 
 def claims(token: str) -> dict:
     return jwt.decode(token, options={"verify_signature": False})
 
 
+# --- playing egress-a / an attacker -------------------------------------------------------
+
+def bound_token(user_tok: str, target: str, key: dpop.Key) -> str:
+    """Do what egress-a does: exchange alice's token for a DPoP-bound token aimed at `target`."""
+    ep = f"{ISSUER['a']}/protocol/openid-connect/token"
+    r = requests.post(ep, auth=("egress-a", EGRESS_A_SECRET), headers={"DPoP": key.proof("POST", ep)}, data={
+        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange", "subject_token": user_tok,
+        "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
+        "requested_token_type": "urn:ietf:params:oauth:token-type:access_token", "audience": ISSUER[target]}, timeout=20)
+    r.raise_for_status()
+    return r.json()["access_token"]
+
+
+def direct(target: str, path: str, token: str, proof: str | None, scheme: str = "DPoP") -> requests.Response:
+    """Call a gateway directly, with whatever token and proof we have."""
+    headers = {"Authorization": f"{scheme} {token}"}
+    if proof:
+        headers["DPoP"] = proof
+    return requests.get(f"{GW[target]}{path}", headers=headers, timeout=30)
+
+
+def signed_call(target: str, path: str, token: str, key: dpop.Key) -> requests.Response:
+    return direct(target, path, token, key.proof("GET", f"{GW[target]}{path}", token))
+
+
+# --- Keycloak state, as trust-sync left it ---------------------------------------------------
+
 def idp_state(p: str) -> dict[str, bool]:
-    """Identity providers in participant p's Keycloak -> enabled, as trust-sync left them."""
     idps = admin(p).get(f"{KC[p]}/admin/realms/{p}/identity-provider/instances", timeout=20).json()
     return {i["alias"]: bool(i.get("enabled")) for i in idps}
 
 
+def client(p: str, client_id: str) -> dict:
+    return admin(p).get(f"{KC[p]}/admin/realms/{p}/clients", params={"clientId": client_id}, timeout=20).json()[0]
+
+
 def gateway_allowed(p: str) -> list[str]:
-    c = admin(p).get(f"{KC[p]}/admin/realms/{p}/clients", params={"clientId": f"gateway-{p}"}, timeout=20).json()[0]
+    c = client(p, f"gateway-{p}")
     return [x for x in c.get("attributes", {}).get("oauth2.jwt.authorization.grant.idp", "").split("##") if x]
+
+
+def egress_targets(p: str) -> set[str]:
+    """Participants egress-p may aim tokens at (one audience mapper each)."""
+    c = client(p, f"egress-{p}")
+    ms = admin(p).get(f"{KC[p]}/admin/realms/{p}/clients/{c['id']}/protocol-mappers/models", timeout=20).json()
+    return {m["name"][len("target-"):] for m in ms if m["name"].startswith("target-")}
 
 
 # --- Authority actions (what the operator does) -----------------------------------------
@@ -100,8 +152,9 @@ def register_participant(alias: str) -> None:
     s.post(f"{KC['authority']}/admin/realms/authority/organizations", json={
         "name": f"Participant {alias.upper()}", "alias": alias, "enabled": True,
         "domains": [{"name": f"participant-{alias}.test"}],
-        "attributes": {"issuer": [f"{KC[alias]}/realms/{alias}"],
-                       "jwks_uri": [f"{KC[alias]}/realms/{alias}/protocol/openid-connect/certs"]},
+        "attributes": {"issuer": [ISSUER[alias]],
+                       "jwks_uri": [f"{ISSUER[alias]}/protocol/openid-connect/certs"],
+                       "gateway_url": [GW[alias]]},
     }, timeout=20).raise_for_status()
 
 
@@ -130,19 +183,21 @@ def set_user_enabled(p: str, username: str, enabled: bool) -> None:
 
 def set_client_token_lifespan(p: str, client_id: str, seconds: str | None) -> None:
     s = admin(p)
-    base = f"{KC[p]}/admin/realms/{p}/clients"
-    c = s.get(base, params={"clientId": client_id}, timeout=20).json()[0]
+    c = client(p, client_id)
     c.setdefault("attributes", {})["access.token.lifespan"] = seconds  # None removes the override
-    s.put(f"{base}/{c['id']}", json=c, timeout=20).raise_for_status()
+    s.put(f"{KC[p]}/admin/realms/{p}/clients/{c['id']}", json=c, timeout=20).raise_for_status()
 
 
 # --- readiness ----------------------------------------------------------------------------
 
 def members_trust_each_other(members: list[str]) -> bool:
+    """Inbound (IdP + gateway allowed list) and outbound (egress targets) are in place."""
     for p in members:
-        state, allowed = idp_state(p), gateway_allowed(p)
+        state, allowed, targets = idp_state(p), gateway_allowed(p), egress_targets(p)
+        if p not in targets:
+            return False
         for q in members:
-            if q != p and not (state.get(q) and q in allowed):
+            if q != p and not (state.get(q) and q in allowed and q in targets):
                 return False
     return True
 
@@ -160,8 +215,9 @@ def wait_for(cond, what: str, timeout: float = 300) -> None:
     raise TimeoutError(f"timed out waiting for: {what} ({last})")
 
 
-def gateways_up() -> bool:
-    return all(requests.get(f"{GW[p]}/health", timeout=5).status_code == 200 for p in PARTICIPANTS)
+def services_up() -> bool:
+    return all(requests.get(f"{u}/health", timeout=5).status_code == 200
+               for p in PARTICIPANTS for u in (GW[p], EGRESS[p]))
 
 
 # --- the pair checks (T3-T6) --------------------------------------------------------------
@@ -175,11 +231,11 @@ def check_pair(home: str, target: str, tokens: dict) -> None:
     pair = f"{home}->{target}"
     linked, unlinked = tokens[LINKED[home]], tokens[UNLINKED[home]]
 
-    r = call(target, "/catalog", unlinked)
+    r = call(home, target, "/catalog", unlinked)
     check("T3", f"{pair}: {UNLINKED[home]} /catalog (remote) -> 200", r.status_code == 200, f"{r.status_code} {r.text}")
-    r = call(target, "/orders", unlinked)
+    r = call(home, target, "/orders", unlinked)
     check("T4", f"{pair}: {UNLINKED[home]} /orders (local, unknown) -> 403", r.status_code == 403, f"{r.status_code} {r.text}")
-    r = call(target, "/orders", linked)
+    r = call(home, target, "/orders", linked)
     check("T5", f"{pair}: {LINKED[home]} /orders (local) -> 200", r.status_code == 200, f"{r.status_code} {r.text}")
     body = r.json() if r.status_code == 200 else {}
     check("T6", f"{pair}: service-{target} sees user, home, local record, roles",
@@ -189,9 +245,61 @@ def check_pair(home: str, target: str, tokens: dict) -> None:
           json.dumps(body))
 
 
+# --- replay tests (T13-T19) ---------------------------------------------------------------
+
+def replay_tests(alice: str) -> None:
+    key = dpop.Key()  # the "egress-a" key, in the hands of the tests
+
+    # T13: a token aimed at b, replayed at c (by b, or by anyone who saw it).
+    t = bound_token(alice, "b", key)
+    r_c = signed_call("c", "/catalog", t, key)
+    r_b = signed_call("b", "/catalog", t, key)
+    check("T13", "token aimed at b, replayed at c -> 401 (and it works at b)",
+          (r_c.status_code, r_b.status_code) == (401, 200), f"c={r_c.status_code} {r_c.text} b={r_b.status_code}")
+
+    # T14: a stolen DPoP-bound token without a proof, or presented as a plain bearer token.
+    t = bound_token(alice, "b", key)
+    r1 = direct("b", "/catalog", t, None)
+    r2 = direct("b", "/catalog", t, None, scheme="Bearer")
+    check("T14", "bound token without DPoP proof, or as Bearer -> 401",
+          (r1.status_code, r2.status_code) == (401, 401), f"{r1.status_code} {r2.status_code}")
+
+    # T15: a captured request (token + proof) sent again.
+    t = bound_token(alice, "b", key)
+    proof = key.proof("GET", f"{GW['b']}/catalog", t)
+    r1, r2 = direct("b", "/catalog", t, proof), direct("b", "/catalog", t, proof)
+    check("T15", "same request replayed (same proof) -> first 200, replay 401",
+          (r1.status_code, r2.status_code) == (200, 401), f"{r1.status_code} {r2.status_code} {r2.text}")
+
+    # T16: the same token again, even with a new valid proof: one token per request.
+    t = bound_token(alice, "b", key)
+    r1, r2 = signed_call("b", "/orders", t, key), signed_call("b", "/orders", t, key)
+    check("T16", "same token, new proof -> first 200, second 401",
+          (r1.status_code, r2.status_code) == (200, 401), f"{r1.status_code} {r2.status_code} {r2.text}")
+
+    # T17: a stolen token, proof made with the attacker's own key.
+    t = bound_token(alice, "b", key)
+    attacker = dpop.Key()
+    r = signed_call("b", "/catalog", t, attacker)
+    check("T17", "stolen bound token, proof by another key -> 401", r.status_code == 401, f"{r.status_code} {r.text}")
+
+    # T18: alice's own user token (stolen inside A) sent straight to another participant.
+    r1 = direct("b", "/catalog", alice, None, scheme="Bearer")
+    r2 = direct("b", "/catalog", alice, attacker.proof("GET", f"{GW['b']}/catalog", alice))
+    check("T18", "stolen user token at another gateway (Bearer or with a proof) -> 401",
+          (r1.status_code, r2.status_code) == (401, 401), f"{r1.status_code} {r2.status_code}")
+
+    # T19: the egress cannot be used from the dataspace network (only from inside a).
+    try:
+        r = requests.get(f"{EGRESS_A_ON_DATASPACE}/b/catalog", headers={"Authorization": f"Bearer {alice}"}, timeout=5)
+        check("T19", "egress-a not reachable from the dataspace network", False, f"answered {r.status_code}")
+    except requests.RequestException:
+        check("T19", "egress-a not reachable from the dataspace network", True)
+
+
 def main() -> None:
     # Start from the known state, even after an aborted run.
-    wait_for(gateways_up, "gateways")
+    wait_for(services_up, "egress and gateways")
     deregister_participant("c")
     set_participant_enabled("a", True)
     for p in PARTICIPANTS:
@@ -199,18 +307,20 @@ def main() -> None:
             if q != p:
                 set_user_enabled(p, f"{LINKED[q]}@{q}", True)
     wait_for(lambda: members_trust_each_other(["a", "b"]), "trust-sync: a and b trust each other")
-    wait_for(lambda: not idp_state("a").get("c") and not idp_state("b").get("c"),
-             "trust-sync: a and b do not trust c yet")
+    wait_for(lambda: "c" in egress_targets("c"), "trust-sync: c may call itself")
+    wait_for(lambda: not idp_state("a").get("c") and not idp_state("b").get("c")
+             and "c" not in egress_targets("a") | egress_targets("b"), "trust-sync: a and b do not trust c yet")
 
-    # T1: every user gets a token from their home IdP, with the dataspace audience.
+    # T1: every user gets a token from their home IdP, for their own egress only.
     tokens = {}
     for p in PARTICIPANTS:
         for user in (LINKED[p], UNLINKED[p]):
             try:
                 tokens[user] = user_token(p, user)
                 c = claims(tokens[user])
-                ok = c["iss"] == f"{KC[p]}/realms/{p}" and c["aud"] == AUD
-                check("T1", f"{user}@{p} gets a token (iss kc-{p}, aud dataspace)", ok, f"iss={c.get('iss')} aud={c.get('aud')}")
+                ok = c["iss"] == ISSUER[p] and c["aud"] in (f"egress-{p}", [f"egress-{p}"])
+                check("T1", f"{user}@{p} gets a token (iss kc-{p}, aud egress-{p} only)", ok,
+                      f"iss={c.get('iss')} aud={c.get('aud')}")
             except Exception as e:
                 check("T1", f"{user}@{p} gets a token", False, str(e))
     if not all(r[2] for r in results):
@@ -224,30 +334,32 @@ def main() -> None:
         except requests.RequestException:
             check("T2", f"service-{p} not reachable without gateway-{p}", True)
 
-    # T7: each participant's own users, at their own gateway.
+    # T7: each participant's own users, at their own gateway (through their egress).
     for p in PARTICIPANTS:
         for user in (LINKED[p], UNLINKED[p]):
-            r1, r2 = call(p, "/catalog", tokens[user]), call(p, "/orders", tokens[user])
+            r1, r2 = call(p, p, "/catalog", tokens[user]), call(p, p, "/orders", tokens[user])
             check("T7", f"{p}->{p}: own user {user} /catalog and /orders -> 200",
                   r1.status_code == 200 and r2.status_code == 200 and r2.json().get("trust_mode") == "local-user",
-                  f"{r1.status_code} {r2.status_code}")
+                  f"{r1.status_code} {r2.status_code} {r2.text}")
 
     # T3-T6 between the current members.
     for home, target in [("a", "b"), ("b", "a")]:
         check_pair(home, target, tokens)
 
-    # T12: participant c joins. Before: a and b reject c's users. Only the Authority acts.
-    before = {t: (call(t, "/catalog", tokens["carl"]).status_code, call(t, "/orders", tokens["chloe"]).status_code)
-              for t in ("a", "b")}
-    check("T12", "before joining: c's users -> 401 at a and b",
-          all(v == (401, 401) for v in before.values()), json.dumps(before))
+    # T12: participant c joins. Before: no traffic between c and the members. Only the Authority acts.
+    before = {f"c->{t}": (call("c", t, "/catalog", tokens["carl"]).status_code,
+                          call("c", t, "/orders", tokens["chloe"]).status_code) for t in ("a", "b")}
+    before |= {f"{h}->c": (call(h, "c", "/catalog", tokens[UNLINKED[h]]).status_code,) for h in ("a", "b")}
+    check("T12", "before joining: c's users -> 401 at a and b; a and b cannot aim tokens at c (403)",
+          all(v == (401, 401) for k, v in before.items() if k.startswith("c->"))
+          and all(v == (403,) for k, v in before.items() if k.endswith("->c")), json.dumps(before))
     register_participant("c")
     time.sleep(PROPAGATION_WAIT)
     try:
         wait_for(lambda: members_trust_each_other(["a", "b", "c"]), "every trust-sync trusts every member", timeout=60)
-        check("T12", "after joining: every trust-sync created the IdPs (no manual step at a, b or c)", True)
+        check("T12", "after joining: every trust-sync set up inbound and outbound trust (no manual step)", True)
     except TimeoutError as e:
-        check("T12", "after joining: every trust-sync created the IdPs", False, str(e))
+        check("T12", "after joining: every trust-sync set up inbound and outbound trust", False, str(e))
 
     # T3-T6 for every pair that involves c.
     tokens = fresh_tokens()
@@ -255,37 +367,51 @@ def main() -> None:
         check_pair(home, target, tokens)
 
     tokens = fresh_tokens()
-    # T8: an issuer that is not a participant, at every gateway.
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    now = int(time.time())
-    forged = jwt.encode({"iss": "http://kc-evil:8080/realms/evil", "sub": "mallory", "aud": AUD, "iat": now,
-                         "exp": now + 120, "jti": str(uuid.uuid4())}, key, algorithm="RS256")
-    codes = {p: (call(p, "/catalog", forged).status_code, call(p, "/orders", forged).status_code) for p in PARTICIPANTS}
-    check("T8", "non-participant issuer -> 401 at every gateway", all(v == (401, 401) for v in codes.values()), json.dumps(codes))
-
-    # T11: tampered, signed with the wrong key, expired - at the other gateways.
     alice = tokens["alice"]
-    head, payload, sig = alice.split(".")
-    pl = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-    pl["preferred_username"] = "admin"
-    tampered = ".".join([head, base64.urlsafe_b64encode(json.dumps(pl).encode()).decode().rstrip("="), sig])
-    wrong_key = jwt.encode({**claims(alice), "jti": str(uuid.uuid4())}, key, algorithm="RS256",
-                           headers={"kid": jwt.get_unverified_header(alice)["kid"]})
-    set_client_token_lifespan("a", "app-a", "2")
+
+    # T8: an issuer that is not a participant (correct DPoP, correct audience), at every gateway.
+    forger, evil = rsa.generate_private_key(public_exponent=65537, key_size=2048), dpop.Key()
+    codes = {}
+    for p in PARTICIPANTS:
+        now = int(time.time())
+        for path in ("/catalog", "/orders"):
+            forged = jwt.encode({"iss": "http://kc-evil:8080/realms/evil", "sub": "mallory", "aud": ISSUER[p],
+                                 "iat": now, "exp": now + 120, "jti": str(uuid.uuid4()), "cnf": {"jkt": evil.jkt}},
+                                forger, algorithm="RS256")
+            codes[f"{p}{path}"] = signed_call(p, path, forged, evil).status_code
+    check("T8", "non-participant issuer -> 401 at every gateway", set(codes.values()) == {401}, json.dumps(codes))
+
+    # T11: real tokens from a, but tampered, signed with the wrong key, or expired -> 401 at b and c.
+    key = dpop.Key()
+    codes = {}
+    for t in ("b", "c"):
+        good = bound_token(alice, t, key)
+        head, payload, sig = good.split(".")
+        pl = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        pl["preferred_username"] = "admin"
+        tampered = ".".join([head, base64.urlsafe_b64encode(json.dumps(pl).encode()).decode().rstrip("="), sig])
+        wrong_key = jwt.encode({**claims(good), "jti": str(uuid.uuid4())}, forger, algorithm="RS256",
+                               headers={"kid": jwt.get_unverified_header(good)["kid"]})
+        codes[f"tampered@{t}"] = signed_call(t, "/catalog", tampered, key).status_code
+        codes[f"wrong-key@{t}"] = signed_call(t, "/catalog", wrong_key, key).status_code
+    set_client_token_lifespan("a", "app-a", "3")
     try:
-        expired = user_token("a", "alice")
+        short = user_token("a", "alice")
+        expired = {t: bound_token(short, t, key) for t in ("b", "c")}  # expires with the user token
     finally:
         set_client_token_lifespan("a", "app-a", None)
-    time.sleep(4)
-    bad = {"tampered": tampered, "wrong-key": wrong_key, "expired": expired}
-    codes = {f"{name}@{p}": (call(p, "/catalog", t).status_code, call(p, "/orders", t).status_code)
-             for name, t in bad.items() for p in ("b", "c")}
-    check("T11", "tampered / wrong key / expired -> 401 at b and c", all(v == (401, 401) for v in codes.values()), json.dumps(codes))
+    time.sleep(5)
+    for t, tok in expired.items():
+        codes[f"expired@{t}"] = signed_call(t, "/catalog", tok, key).status_code
+    check("T11", "tampered / wrong key / expired -> 401 at b and c", set(codes.values()) == {401}, json.dumps(codes))
+
+    # T13-T19: replay.
+    replay_tests(alice)
 
     # T10: b blocks alice's local record. Only b is affected, only local mode.
     set_user_enabled("b", "alice@a", False)
     try:
-        r1, r2, r3 = call("b", "/orders", alice), call("b", "/catalog", alice), call("c", "/orders", alice)
+        r1, r2, r3 = call("a", "b", "/orders", alice), call("a", "b", "/catalog", alice), call("a", "c", "/orders", alice)
         check("T10", "b disables alice@a: b /orders 403, b /catalog 200, c /orders still 200",
               (r1.status_code, r2.status_code, r3.status_code) == (403, 200, 200),
               f"{r1.status_code} {r2.status_code} {r3.status_code}")
@@ -296,8 +422,9 @@ def main() -> None:
     set_participant_enabled("a", False)
     try:
         time.sleep(PROPAGATION_WAIT)
-        codes = {t: (call(t, "/catalog", tokens["anna"]).status_code, call(t, "/orders", alice).status_code) for t in ("b", "c")}
-        others = (call("c", "/orders", tokens["bob"]).status_code, call("b", "/orders", tokens["chloe"]).status_code)
+        codes = {t: (call("a", t, "/catalog", tokens["anna"]).status_code, call("a", t, "/orders", alice).status_code)
+                 for t in ("b", "c")}
+        others = (call("b", "c", "/orders", tokens["bob"]).status_code, call("c", "b", "/orders", tokens["chloe"]).status_code)
         check("T9", "a removed: a's users -> 401 at b and c; b<->c still 200",
               all(v == (401, 401) for v in codes.values()) and others == (200, 200),
               f"{json.dumps(codes)} b<->c={others}")

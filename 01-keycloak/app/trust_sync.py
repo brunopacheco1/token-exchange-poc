@@ -3,19 +3,25 @@
 Every participant runs its own instance (trust-sync-a, -b, -c), with its own
 credentials: it needs admin rights on that participant's Keycloak only.
 
-For every OTHER participant in the registry it keeps an identity provider
-(type "jwt-authorization-grant") in the local realm:
-  - created if missing,
+Inbound (other participants' users coming here). For every OTHER participant
+it keeps an identity provider (type "jwt-authorization-grant") in the local realm:
+  - created if missing, one-time assertions only (no reuse),
   - enabled / disabled to follow the registry,
   - listed in the gateway client's "allowed identity providers".
-
 It never deletes an identity provider: deleting would also delete the links
 of local users (local mode records). Disabling is enough to stop trust.
+
+Outbound (this participant's users going elsewhere). For every ENABLED
+participant, and for itself, it keeps:
+  - a "target" client whose clientId is that participant's issuer URL,
+  - an audience mapper on the egress client for that target.
+The egress client can then exchange a user's token for a token aimed at
+exactly one target (aud = target issuer). Disabled or removed participants
+lose their mapper, so no token can be aimed at them any more.
 
 Runs in a loop every SYNC_INTERVAL seconds.
 """
 
-import json
 import os
 import sys
 import time
@@ -29,9 +35,11 @@ KC_URL = os.environ["LOCAL_KC_URL"]
 REALM = os.environ["LOCAL_REALM"]
 SYNC_CLIENT_ID = os.environ.get("SYNC_CLIENT_ID", "trust-sync")
 SYNC_CLIENT_SECRET = os.environ["TRUST_SYNC_SECRET"]
+SELF_ISSUER = os.environ["SELF_ISSUER"]
 GATEWAY_CLIENT_ID = os.environ["GATEWAY_CLIENT_ID"]
+EGRESS_CLIENT_ID = os.environ["EGRESS_CLIENT_ID"]
 INTERVAL = float(os.environ.get("SYNC_INTERVAL", "5"))
-DATASPACE_AUDIENCE = os.environ["DATASPACE_AUDIENCE"]
+MAPPER_PREFIX = "target-"
 
 ADMIN = f"{KC_URL}/admin/realms/{REALM}"
 
@@ -63,19 +71,57 @@ def desired_idp(p: dict) -> dict:
             "useJwksUrl": "true",
             "jwksUrl": p["jwks_uri"],
             "jwtAuthorizationGrantEnabled": "true",
-            # The gateway sends the same assertion for every call while it is valid,
-            # so reuse must be allowed. Acceptable here: only the confidential gateway
-            # client may use this grant. See docs/keycloak.md.
-            "jwtAuthorizationGrantAssertionReuseAllowed": "true",
+            # One-time assertions: a token aimed at us can be traded only once.
+            "jwtAuthorizationGrantAssertionReuseAllowed": "false",
             "jwtAuthorizationGrantMaxAllowedAssertionExpiration": "300",
             "jwtAuthorizationGrantAllowedClockSkew": "5",
         },
     }
 
 
+def client_by_id(s: requests.Session, client_id: str) -> dict | None:
+    found = s.get(f"{ADMIN}/clients", params={"clientId": client_id}, timeout=30).json()
+    return found[0] if found else None
+
+
+def sync_targets(s: requests.Session, registry: list[dict]) -> None:
+    """Outbound: one target client + one egress audience mapper per reachable participant."""
+    targets = {p["id"]: p["issuer"] for p in registry if p["enabled"] and p["id"] != SELF_ID}
+    targets[SELF_ID] = SELF_ISSUER  # own users may always call their own participant
+
+    for pid, issuer in targets.items():
+        if client_by_id(s, issuer) is None:
+            s.post(f"{ADMIN}/clients", json={
+                "clientId": issuer, "name": f"Target participant {pid}",
+                "description": "Audience only: tokens for this participant are exchanged for this client id.",
+                "enabled": True, "publicClient": False, "standardFlowEnabled": False,
+                "directAccessGrantsEnabled": False, "serviceAccountsEnabled": False,
+            }, timeout=30).raise_for_status()
+            log(f"created target client '{issuer}'")
+
+    egress = client_by_id(s, EGRESS_CLIENT_ID)
+    mappers_url = f"{ADMIN}/clients/{egress['id']}/protocol-mappers/models"
+    have = {m["name"]: m for m in s.get(mappers_url, timeout=30).json() if m["name"].startswith(MAPPER_PREFIX)}
+    want = {MAPPER_PREFIX + pid: issuer for pid, issuer in targets.items()}
+    for name, issuer in want.items():
+        if name not in have:
+            s.post(mappers_url, json={
+                "name": name, "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+                "config": {"included.client.audience": issuer, "access.token.claim": "true",
+                           "id.token.claim": "false", "introspection.token.claim": "true"},
+            }, timeout=30).raise_for_status()
+            log(f"egress may now aim tokens at '{issuer}'")
+    for name, m in have.items():
+        if name not in want:
+            s.delete(f"{mappers_url}/{m['id']}", timeout=30).raise_for_status()
+            log(f"egress may no longer aim tokens at '{m['config'].get('included.client.audience')}'")
+
+
 def sync_once() -> None:
-    participants = [p for p in fetch_participants() if p["id"] != SELF_ID]
+    registry = fetch_participants()
+    participants = [p for p in registry if p["id"] != SELF_ID]
     s = admin_session()
+    sync_targets(s, registry)
 
     existing = {i["alias"]: i for i in s.get(f"{ADMIN}/identity-provider/instances", timeout=30).json()}
     for p in participants:
@@ -104,19 +150,13 @@ def sync_once() -> None:
 
     # Gateway client: allowed identity providers = enabled participants.
     allowed = sorted(p["id"] for p in participants if p["enabled"])
-    client = s.get(f"{ADMIN}/clients", params={"clientId": GATEWAY_CLIENT_ID}, timeout=30).json()[0]
+    client = client_by_id(s, GATEWAY_CLIENT_ID)
     attrs = client.setdefault("attributes", {})
-    want = {
-        # Keycloak stores multi-valued attributes joined by "##".
-        "oauth2.jwt.authorization.grant.idp": "##".join(allowed),
-        # Accept the dataspace-wide audience from every participant
-        # (instead of this Keycloak's own issuer URL).
-        "oauth2.jwt.authorization.grant.audience": json.dumps(
-            [{"key": a, "value": DATASPACE_AUDIENCE} for a in allowed], separators=(",", ":")
-        ),
-    }
-    if any(attrs.get(k, "") != v for k, v in want.items()):
-        attrs.update(want)
+    # Keycloak stores multi-valued attributes joined by "##". No custom audience:
+    # Keycloak's default check (aud = this realm's issuer) is what we want.
+    want = "##".join(allowed)
+    if attrs.get("oauth2.jwt.authorization.grant.idp", "") != want:
+        attrs["oauth2.jwt.authorization.grant.idp"] = want
         s.put(f"{ADMIN}/clients/{client['id']}", json=client, timeout=30).raise_for_status()
         log(f"gateway allowed identity providers = {allowed}")
 

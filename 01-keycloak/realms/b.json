@@ -2,6 +2,9 @@
   "realm": "b",
   "enabled": true,
   "accessTokenLifespan": 240,
+  "attributes": {
+    "allowedProtocolMapperTypesForClientAdministrators": "oidc-audience-mapper"
+  },
   "roles": {
     "realm": [
       {
@@ -29,11 +32,11 @@
       "fullScopeAllowed": false,
       "protocolMappers": [
         {
-          "name": "audience-dataspace",
+          "name": "audience-egress-b",
           "protocol": "openid-connect",
           "protocolMapper": "oidc-audience-mapper",
           "config": {
-            "included.custom.audience": "${DATASPACE_AUDIENCE}",
+            "included.client.audience": "egress-b",
             "access.token.claim": "true",
             "id.token.claim": "false"
           }
@@ -41,9 +44,25 @@
       ]
     },
     {
+      "clientId": "egress-b",
+      "name": "Participant B egress gateway",
+      "description": "Confidential client. Exchanges a user's token for a token aimed at ONE target participant, bound to the egress DPoP key (RFC 8693 + RFC 9449). The audience mappers (one per target) are managed by trust-sync.",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "${EGRESS_B_SECRET}",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "attributes": {
+        "standard.token.exchange.enabled": "true",
+        "dpop.bound.access.tokens": "true"
+      }
+    },
+    {
       "clientId": "gateway-b",
       "name": "Participant B auth gateway",
-      "description": "Confidential client. Trades tokens from other participants with the JWT Authorization Grant (local mode). Allowed identity providers and audiences are managed by trust-sync.",
+      "description": "Confidential client. Trades tokens from other participants with the JWT Authorization Grant (local mode). Allowed identity providers are managed by trust-sync.",
       "enabled": true,
       "publicClient": false,
       "secret": "${GATEWAY_B_SECRET}",
@@ -178,6 +197,13 @@
   "scopeMappings": [
     {
       "client": "app-b",
+      "roles": [
+        "catalog-reader",
+        "orders-reader"
+      ]
+    },
+    {
+      "client": "egress-b",
       "roles": [
         "catalog-reader",
         "orders-reader"

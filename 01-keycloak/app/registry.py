@@ -6,6 +6,7 @@ Each organization is one participant:
   enabled             -> is the participant currently a member of the dataspace?
   attributes.issuer   -> the participant's token issuer
   attributes.jwks_uri -> where to find the participant's public keys
+  attributes.gateway_url -> where the participant's (ingress) gateway listens
 """
 
 import os
@@ -43,11 +44,11 @@ def fetch_participants() -> list[dict]:
         attrs = org.get("attributes") or {}
         issuer = (attrs.get("issuer") or [None])[0]
         jwks_uri = (attrs.get("jwks_uri") or [None])[0]
-        if not issuer or not jwks_uri:
+        gateway_url = (attrs.get("gateway_url") or [None])[0]
+        if not issuer or not jwks_uri or not gateway_url:
             continue  # incomplete entry: ignore it
-        participants.append(
-            {"id": org["alias"], "enabled": bool(org.get("enabled")), "issuer": issuer, "jwks_uri": jwks_uri}
-        )
+        participants.append({"id": org["alias"], "enabled": bool(org.get("enabled")), "issuer": issuer,
+                             "jwks_uri": jwks_uri, "gateway_url": gateway_url})
     return participants
 
 
@@ -57,12 +58,20 @@ class CachedRegistry:
     def __init__(self, ttl: float):
         self.ttl = ttl
         self._loaded_at = 0.0
-        self._by_issuer: dict[str, dict] = {}
+        self._all: list[dict] = []
+
+    def _participants(self) -> list[dict]:
+        if time.monotonic() - self._loaded_at > self.ttl:
+            self._all = fetch_participants()
+            self._loaded_at = time.monotonic()
+        return self._all
+
+    def _active(self, key: str, value: str) -> dict | None:
+        """Return the participant only if it exists AND is enabled."""
+        return next((p for p in self._participants() if p[key] == value and p["enabled"]), None)
 
     def participant_for_issuer(self, issuer: str) -> dict | None:
-        """Return the participant only if it exists AND is enabled."""
-        if time.monotonic() - self._loaded_at > self.ttl:
-            self._by_issuer = {p["issuer"]: p for p in fetch_participants()}
-            self._loaded_at = time.monotonic()
-        p = self._by_issuer.get(issuer)
-        return p if p and p["enabled"] else None
+        return self._active("issuer", issuer)
+
+    def participant_by_id(self, participant_id: str) -> dict | None:
+        return self._active("id", participant_id)

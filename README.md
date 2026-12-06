@@ -25,7 +25,7 @@ Each folder in this repository implements **the same scenario** with a
 │   ├── concepts.md    – terms, standards and trust models
 │   ├── keycloak.md    – design of the first PoC (multiple Keycloaks)
 │   └── ROADMAP.md     – technologies we could try next
-└── 01-keycloak/       – first PoC: Authority registry + participant Keycloaks + gateway
+└── 01-keycloak/       – first PoC: Authority registry + participant Keycloaks + egress + gateway
     └── docs/          – C4 diagrams (editable .drawio.svg) and Keycloak options comparison
 ```
 
@@ -33,7 +33,7 @@ Each folder in this repository implements **the same scenario** with a
 
 | # | Folder         | Technology                                  | Status   |
 |---|----------------|---------------------------------------------|----------|
-| 1 | `01-keycloak/` | Keycloak 26.8.2: Authority registry + participants A, B, C (each with Keycloak, trust-sync, gateway, service) | Built – 45/45 checks pass (T1–T12, every pair) |
+| 1 | `01-keycloak/` | Keycloak 26.8.2: Authority registry + participants A, B, C (each with Keycloak, trust-sync, egress, gateway, service); no token replay (identity chaining + DPoP) | Built – 52/52 checks pass (T1–T19, every pair) |
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for other candidates.
 

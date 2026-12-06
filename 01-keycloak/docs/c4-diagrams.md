@@ -28,12 +28,16 @@ grey = software system shown collapsed, dashed box = system boundary (one per or
   participants). B's own Keycloak says *which foreign users* B knows locally
   (local mode only).
 - **Same software at every participant.** A, B and C each run Keycloak,
-  `trust-sync`, a gateway and a service. The view shows A as home and B as
-  target; calls go both ways and between every pair. C is collapsed: it has the
-  same containers.
-- Every gateway and every `trust-sync` reads the registry (the two shared
+  `trust-sync`, an egress (way out), a gateway (way in) and a service. The view
+  shows A as home and B as target; calls go both ways and between every pair.
+  A's way in and all of C are collapsed (grey): same containers.
+- **No token replay.** A user's token never leaves A: `egress-a` exchanges it
+  for a token aimed at B only, bound to its DPoP key, used once. B's gateway
+  checks the proof, the audience and one-time use.
+- Every egress, gateway and `trust-sync` reads the registry (the two shared
   lines at the top and bottom).
-- Each service is on a network only its own gateway can reach (test T2).
+- Each service is on a network only its own gateway can reach (test T2). Each
+  egress is on a network only its own users can reach (test T19).
 
 ## 2. Dynamic diagrams
 
@@ -42,26 +46,33 @@ grey = software system shown collapsed, dashed box = system boundary (one per or
 ![C4 dynamic diagram: participant C joins](diagrams/c4-dynamic-join.drawio.svg)
 
 Only step 1 is done by hand, at the Authority. Everything else follows from the
-registry. `gateway-a` does step 4 the same way as `gateway-b` (not drawn). C's
-own `trust-sync-c` already trusts A and B, since it reads the same registry. Removing a participant (test T9) is the same flow with "disable
-Organization" in step 1: `trust-sync` disables the IdP (never deletes it, so
-local records keep their links) and the gateway rejects the issuer.
+registry. In step 3 each `trust-sync` sets up both directions: the identity
+provider for C (C's users coming in) and a target client for C (own users going
+to C). A's gateway and egress do step 4 the same way as B's (not drawn). C's
+own `trust-sync-c` already trusts A and B, since it reads the same registry.
+Removing a participant (test T9) is the same flow with "disable Organization"
+in step 1: `trust-sync` disables the IdP (never deletes it, so local records
+keep their links) and removes the target, and the gateways reject the issuer.
 
 ### 2b. Remote mode – anna (user of A) reads `/catalog` (test T3)
 
 ![C4 dynamic diagram: remote mode](diagrams/c4-dynamic-remote.drawio.svg)
 
 B trusts A's token and claims. B keeps no record of anna, and B's Keycloak
-is not involved.
+is not involved. Steps 4–5 make the token valid only at B, only once, only with
+egress-a's key; step 8 checks exactly that.
 
 ### 2c. Local mode – alice (user of A) reads `/orders` (test T5)
 
 ![C4 dynamic diagram: local mode](diagrams/c4-dynamic-local.drawio.svg)
 
-B also requires its own record of alice, with roles B gave her. Step 6 is
-Keycloak's **JWT Authorization Grant** (RFC 7523). If step 7 finds no linked
-record (anna, test T4) or a disabled one (test T10), kc-b refuses the grant
-and the gateway answers 403.
+B also requires its own record of alice, with roles B assigned to it. Step 9 is
+Keycloak's **JWT Authorization Grant** (RFC 7523), accepted once per token.
+If step 10 finds no linked record (anna, test T4) or a disabled one (test T10),
+kc-b refuses the grant and the gateway answers 403.
 
-A user of B (bob) skips steps 4–8: his token comes from kc-b, and the gateway
-checks it with kc-b's keys and roles (test T7).
+kc-b does not check the DPoP binding itself: the gateway does it in step 8,
+before step 9.
+
+A user of B (bob) calling B goes through `egress-b` too: the user token is exchanged
+for one aimed at B, and the gateway checks it with kc-b's keys and roles (test T7).
