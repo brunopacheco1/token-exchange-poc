@@ -1,18 +1,23 @@
 # PoC 1 - multiple Keycloaks with a central Authority.
 # See README.md in this folder and ../docs/keycloak.md.
 #
-# Symmetric setup: every participant (a, b, c) runs the same five services:
+# Symmetric setup: every participant (a, b, c) runs the same six services:
 #   kc-X          its identity provider (Keycloak, realm X)
 #   trust-sync-X  applies the Authority's registry to kc-X
-#   egress-X      the way OUT: X's users call other participants only through it.
-#                 Listens only on X-users (fixed IP), never on the dataspace network.
-#   gateway-X     the way IN: authn/authz in front of service-X (port 809N on localhost)
+#   app-X         backend of X's application (Backend-for-Frontend). Users log in
+#                 here and get a session cookie; their tokens stay in the backend.
+#   egress-X      the way OUT: app-X calls other participants only through it.
+#                 Accepts calls only from X-apps, never from the dataspace network.
+#   gateway-X     the way IN, in front of service-X. From other participants (DPoP,
+#                 dataspace network) and from app-X (internal path, X-apps only).
+#                 Port 809N on localhost.
 #   service-X     business API, only on the internal network X-internal
 # Participant c runs from the start but is NOT in the registry: it joins during the tests.
 #
 # Networks:
 #   dataspace   between participants (Keycloaks, gateways, egress outbound calls)
-#   X-users     X's users -> egress-X (the tests container stands in for the users)
+#   X-users     X's users -> app-X (the tests container stands in for the users)
+#   X-apps      app-X -> kc-X, egress-X, gateway-X (internal path)
 #   X-internal  gateway-X -> service-X
 #
 # Secrets: each service gets ONLY the variables it needs (no shared env_file).
@@ -24,7 +29,6 @@
 x-keycloak: &keycloak
   image: quay.io/keycloak/keycloak:${KEYCLOAK_VERSION:-26.8.2}
   command: ["start-dev", "--import-realm"]
-  networks: [dataspace]
   healthcheck:
     # The Keycloak image has no curl: use bash /dev/tcp on the management port.
     test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
@@ -55,6 +59,7 @@ services:
   # ---------------------------------------------------------------- Authority
   kc-authority:
     <<: *keycloak
+    networks: [dataspace]
     environment:
       <<: *keycloak-env
       KC_HOSTNAME: http://kc-authority:8080
@@ -67,14 +72,16 @@ services:
   # ---------------------------------------------------------------- Participant A
   kc-a:
     <<: *keycloak
+    networks: [dataspace, a-apps]
     environment:
       <<: *keycloak-env
       KC_HOSTNAME: http://kc-a:8080
       ALICE_PASSWORD: ${ALICE_PASSWORD}
       ANNA_PASSWORD: ${ANNA_PASSWORD}
+      APP_A_SECRET: ${APP_A_SECRET}
+      EGRESS_A_SECRET: ${EGRESS_A_SECRET}
       GATEWAY_A_SECRET: ${GATEWAY_A_SECRET}
       TRUST_SYNC_A_SECRET: ${TRUST_SYNC_A_SECRET}
-      EGRESS_A_SECRET: ${EGRESS_A_SECRET}
     volumes:
       - ./realms/a.json:/opt/keycloak/data/import/a.json:ro,Z
 
@@ -85,7 +92,6 @@ services:
       SELF_PARTICIPANT: a
       LOCAL_KC_URL: http://kc-a:8080
       LOCAL_REALM: a
-      SELF_ISSUER: http://kc-a:8080/realms/a
       GATEWAY_CLIENT_ID: gateway-a
       EGRESS_CLIENT_ID: egress-a
       TRUST_SYNC_SECRET: ${TRUST_SYNC_A_SECRET}
@@ -97,22 +103,35 @@ services:
       <<: *depends-on-authority
       kc-a: { condition: service_healthy }
 
+  app-a:
+    <<: *app
+    command: ["python", "app.py"]
+    environment:
+      SELF_PARTICIPANT: a
+      SELF_ISSUER: http://kc-a:8080/realms/a
+      APP_CLIENT_ID: app-a
+      APP_SECRET: ${APP_A_SECRET}
+      EGRESS_URL: http://egress-a:8080
+      GATEWAY_URL: http://gateway-a:8080
+    networks: [a-users, a-apps]
+    depends_on:
+      kc-a: { condition: service_healthy }
+      egress-a: { condition: service_started }
+      gateway-a: { condition: service_started }
+
   egress-a:
     <<: *app
     command: ["python", "egress.py"]
     environment:
       SELF_PARTICIPANT: a
       SELF_ISSUER: http://kc-a:8080/realms/a
-      SELF_GATEWAY_URL: http://gateway-a:8080
       EGRESS_CLIENT_ID: egress-a
       EGRESS_SECRET: ${EGRESS_A_SECRET}
-      EGRESS_BIND: 10.201.1.10
+      ALLOWED_NET: 10.201.11.0/24
       REGISTRY_CLIENT_ID: registry-reader-a
       REGISTRY_READER_SECRET: ${REGISTRY_READER_A_SECRET}
       REGISTRY_TTL: "5"
-    networks:
-      dataspace: { ipv4_address: 10.201.0.201 }
-      a-users: { ipv4_address: 10.201.1.10 }
+    networks: [dataspace, a-apps]
     depends_on:
       <<: *depends-on-authority
       kc-a: { condition: service_healthy }
@@ -129,8 +148,9 @@ services:
       REGISTRY_CLIENT_ID: registry-reader-a
       REGISTRY_READER_SECRET: ${REGISTRY_READER_A_SECRET}
       UPSTREAM: http://service-a:8000
+      INTERNAL_NET: 10.201.11.0/24
       REGISTRY_TTL: "5"
-    networks: [dataspace, a-internal]
+    networks: [dataspace, a-internal, a-apps]
     ports: ["127.0.0.1:8091:8080"]
     depends_on:
       <<: *depends-on-authority
@@ -147,14 +167,16 @@ services:
   # ---------------------------------------------------------------- Participant B
   kc-b:
     <<: *keycloak
+    networks: [dataspace, b-apps]
     environment:
       <<: *keycloak-env
       KC_HOSTNAME: http://kc-b:8080
       BOB_PASSWORD: ${BOB_PASSWORD}
       BEN_PASSWORD: ${BEN_PASSWORD}
+      APP_B_SECRET: ${APP_B_SECRET}
+      EGRESS_B_SECRET: ${EGRESS_B_SECRET}
       GATEWAY_B_SECRET: ${GATEWAY_B_SECRET}
       TRUST_SYNC_B_SECRET: ${TRUST_SYNC_B_SECRET}
-      EGRESS_B_SECRET: ${EGRESS_B_SECRET}
     volumes:
       - ./realms/b.json:/opt/keycloak/data/import/b.json:ro,Z
 
@@ -165,7 +187,6 @@ services:
       SELF_PARTICIPANT: b
       LOCAL_KC_URL: http://kc-b:8080
       LOCAL_REALM: b
-      SELF_ISSUER: http://kc-b:8080/realms/b
       GATEWAY_CLIENT_ID: gateway-b
       EGRESS_CLIENT_ID: egress-b
       TRUST_SYNC_SECRET: ${TRUST_SYNC_B_SECRET}
@@ -177,22 +198,35 @@ services:
       <<: *depends-on-authority
       kc-b: { condition: service_healthy }
 
+  app-b:
+    <<: *app
+    command: ["python", "app.py"]
+    environment:
+      SELF_PARTICIPANT: b
+      SELF_ISSUER: http://kc-b:8080/realms/b
+      APP_CLIENT_ID: app-b
+      APP_SECRET: ${APP_B_SECRET}
+      EGRESS_URL: http://egress-b:8080
+      GATEWAY_URL: http://gateway-b:8080
+    networks: [b-users, b-apps]
+    depends_on:
+      kc-b: { condition: service_healthy }
+      egress-b: { condition: service_started }
+      gateway-b: { condition: service_started }
+
   egress-b:
     <<: *app
     command: ["python", "egress.py"]
     environment:
       SELF_PARTICIPANT: b
       SELF_ISSUER: http://kc-b:8080/realms/b
-      SELF_GATEWAY_URL: http://gateway-b:8080
       EGRESS_CLIENT_ID: egress-b
       EGRESS_SECRET: ${EGRESS_B_SECRET}
-      EGRESS_BIND: 10.201.2.10
+      ALLOWED_NET: 10.201.12.0/24
       REGISTRY_CLIENT_ID: registry-reader-b
       REGISTRY_READER_SECRET: ${REGISTRY_READER_B_SECRET}
       REGISTRY_TTL: "5"
-    networks:
-      dataspace: { ipv4_address: 10.201.0.202 }
-      b-users: { ipv4_address: 10.201.2.10 }
+    networks: [dataspace, b-apps]
     depends_on:
       <<: *depends-on-authority
       kc-b: { condition: service_healthy }
@@ -209,8 +243,9 @@ services:
       REGISTRY_CLIENT_ID: registry-reader-b
       REGISTRY_READER_SECRET: ${REGISTRY_READER_B_SECRET}
       UPSTREAM: http://service-b:8000
+      INTERNAL_NET: 10.201.12.0/24
       REGISTRY_TTL: "5"
-    networks: [dataspace, b-internal]
+    networks: [dataspace, b-internal, b-apps]
     ports: ["127.0.0.1:8092:8080"]
     depends_on:
       <<: *depends-on-authority
@@ -227,14 +262,16 @@ services:
   # ---------------------------------------------------------------- Participant C (joins later)
   kc-c:
     <<: *keycloak
+    networks: [dataspace, c-apps]
     environment:
       <<: *keycloak-env
       KC_HOSTNAME: http://kc-c:8080
       CHLOE_PASSWORD: ${CHLOE_PASSWORD}
       CARL_PASSWORD: ${CARL_PASSWORD}
+      APP_C_SECRET: ${APP_C_SECRET}
+      EGRESS_C_SECRET: ${EGRESS_C_SECRET}
       GATEWAY_C_SECRET: ${GATEWAY_C_SECRET}
       TRUST_SYNC_C_SECRET: ${TRUST_SYNC_C_SECRET}
-      EGRESS_C_SECRET: ${EGRESS_C_SECRET}
     volumes:
       - ./realms/c.json:/opt/keycloak/data/import/c.json:ro,Z
 
@@ -245,7 +282,6 @@ services:
       SELF_PARTICIPANT: c
       LOCAL_KC_URL: http://kc-c:8080
       LOCAL_REALM: c
-      SELF_ISSUER: http://kc-c:8080/realms/c
       GATEWAY_CLIENT_ID: gateway-c
       EGRESS_CLIENT_ID: egress-c
       TRUST_SYNC_SECRET: ${TRUST_SYNC_C_SECRET}
@@ -257,22 +293,35 @@ services:
       <<: *depends-on-authority
       kc-c: { condition: service_healthy }
 
+  app-c:
+    <<: *app
+    command: ["python", "app.py"]
+    environment:
+      SELF_PARTICIPANT: c
+      SELF_ISSUER: http://kc-c:8080/realms/c
+      APP_CLIENT_ID: app-c
+      APP_SECRET: ${APP_C_SECRET}
+      EGRESS_URL: http://egress-c:8080
+      GATEWAY_URL: http://gateway-c:8080
+    networks: [c-users, c-apps]
+    depends_on:
+      kc-c: { condition: service_healthy }
+      egress-c: { condition: service_started }
+      gateway-c: { condition: service_started }
+
   egress-c:
     <<: *app
     command: ["python", "egress.py"]
     environment:
       SELF_PARTICIPANT: c
       SELF_ISSUER: http://kc-c:8080/realms/c
-      SELF_GATEWAY_URL: http://gateway-c:8080
       EGRESS_CLIENT_ID: egress-c
       EGRESS_SECRET: ${EGRESS_C_SECRET}
-      EGRESS_BIND: 10.201.3.10
+      ALLOWED_NET: 10.201.13.0/24
       REGISTRY_CLIENT_ID: registry-reader-c
       REGISTRY_READER_SECRET: ${REGISTRY_READER_C_SECRET}
       REGISTRY_TTL: "5"
-    networks:
-      dataspace: { ipv4_address: 10.201.0.203 }
-      c-users: { ipv4_address: 10.201.3.10 }
+    networks: [dataspace, c-apps]
     depends_on:
       <<: *depends-on-authority
       kc-c: { condition: service_healthy }
@@ -289,8 +338,9 @@ services:
       REGISTRY_CLIENT_ID: registry-reader-c
       REGISTRY_READER_SECRET: ${REGISTRY_READER_C_SECRET}
       UPSTREAM: http://service-c:8000
+      INTERNAL_NET: 10.201.13.0/24
       REGISTRY_TTL: "5"
-    networks: [dataspace, c-internal]
+    networks: [dataspace, c-internal, c-apps]
     ports: ["127.0.0.1:8093:8080"]
     depends_on:
       <<: *depends-on-authority
@@ -311,7 +361,9 @@ services:
     environment:
       KC_ADMIN_USER: ${KC_ADMIN_USER}
       KC_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD}
-      # The tests also play an egress (attacker / replay tests): they need its secret.
+      # The replay tests also play A's app backend and egress, and then an attacker:
+      # they need those two secrets of A.
+      APP_A_SECRET: ${APP_A_SECRET}
       EGRESS_A_SECRET: ${EGRESS_A_SECRET}
       ALICE_PASSWORD: ${ALICE_PASSWORD}
       ANNA_PASSWORD: ${ANNA_PASSWORD}
@@ -323,6 +375,9 @@ services:
     networks: [dataspace, a-users, b-users, c-users]
     profiles: [tests]
     depends_on:
+      app-a: { condition: service_started }
+      app-b: { condition: service_started }
+      app-c: { condition: service_started }
       egress-a: { condition: service_started }
       egress-b: { condition: service_started }
       egress-c: { condition: service_started }
@@ -334,19 +389,29 @@ services:
       trust-sync-c: { condition: service_started }
 
 networks:
-  # Fixed subnets: each egress gets a fixed IP to bind to (see EGRESS_BIND).
-  # Fixed IPs use .201+ so they never clash with automatically assigned ones.
+  # Fixed subnets: each egress and gateway knows its participant's internal app
+  # network (ALLOWED_NET, INTERNAL_NET). No fixed addresses: podman assigns them
+  # in no fixed order, so a fixed one can clash.
   dataspace:
     ipam: { config: [{ subnet: 10.201.0.0/24 }] }
   a-users:
     internal: true
     ipam: { config: [{ subnet: 10.201.1.0/24 }] }
+  a-apps:
+    internal: true
+    ipam: { config: [{ subnet: 10.201.11.0/24 }] }
+  a-internal: { internal: true }
   b-users:
     internal: true
     ipam: { config: [{ subnet: 10.201.2.0/24 }] }
+  b-apps:
+    internal: true
+    ipam: { config: [{ subnet: 10.201.12.0/24 }] }
+  b-internal: { internal: true }
   c-users:
     internal: true
     ipam: { config: [{ subnet: 10.201.3.0/24 }] }
-  a-internal: { internal: true }
-  b-internal: { internal: true }
+  c-apps:
+    internal: true
+    ipam: { config: [{ subnet: 10.201.13.0/24 }] }
   c-internal: { internal: true }

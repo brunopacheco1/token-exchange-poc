@@ -2,18 +2,25 @@
 The authentication and authorization layer. Configured only by environment
 variables: the same code runs at every participant.
 
-Every caller is an egress gateway (its own participant's, or another one's):
+Two ways in, same authorization rules behind them:
 
+  From other participants (their egress), over the dataspace network:
     GET http://gateway-b:8080/<path>
     Authorization: DPoP <token>       DPoP: <proof>
+
+  From this participant's own app backend (own users), over the internal app network:
+    GET http://gateway-b:8080/<path>
+    Authorization: Bearer <user token>
+  Accepted only from INTERNAL_NET, and only for tokens of its own Keycloak aimed at
+  this gateway. From anywhere else a bearer token is refused.
 
 Routes (see ROUTES):
   /catalog -> REMOTE mode: trust the home participant's token and claims.
   /orders  -> LOCAL mode:  also require a local account here (JWT Authorization Grant at own Keycloak).
 
-Checks, in order. Any failure is 401 (403 for authorization):
+Checks for other participants, in order. Any failure is 401 (403 for authorization):
   1. A DPoP-bound token and a DPoP proof. Plain bearer tokens are refused.
-  2. Issuer is this participant itself, or an ENABLED participant in the Authority's registry.
+  2. Issuer is an ENABLED participant in the Authority's registry (not this one).
   3. Signature (issuer's JWKS), expiry, and audience = exactly this participant's issuer.
      A token aimed at another participant is refused here.
   4. The proof: signed by the key the token is bound to (cnf.jkt), for this method
@@ -23,6 +30,7 @@ Checks, in order. Any failure is 401 (403 for authorization):
 Then the request is forwarded to the local service with identity headers.
 """
 
+import ipaddress
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,6 +48,7 @@ TOKEN_ENDPOINT = f"{SELF_ISSUER}/protocol/openid-connect/token"
 GATEWAY_CLIENT_ID = os.environ["GATEWAY_CLIENT_ID"]
 GATEWAY_SECRET = os.environ["GATEWAY_SECRET"]
 UPSTREAM = os.environ["UPSTREAM"]
+INTERNAL_NET = ipaddress.ip_network(os.environ["INTERNAL_NET"])  # own app backend's network
 REGISTRY_TTL = float(os.environ.get("REGISTRY_TTL", "5"))
 
 # Use case -> trust mode, and the role needed when the user is known locally.
@@ -60,7 +69,7 @@ class Deny(Exception):
         self.reason = reason
 
 
-def verify(token: str, jwks_uri: str, issuer: str, audience: str | None) -> dict:
+def verify(token: str, jwks_uri: str, issuer: str, audience: str | None, exact: bool = True) -> dict:
     client = _jwks_clients.setdefault(jwks_uri, jwt.PyJWKClient(jwks_uri, cache_keys=True))
     try:
         key = client.get_signing_key_from_jwt(token).key
@@ -70,8 +79,9 @@ def verify(token: str, jwks_uri: str, issuer: str, audience: str | None) -> dict
         )
     except jwt.PyJWTError as e:
         raise Deny(401, f"invalid token: {e}")
-    # PyJWT accepts a list that CONTAINS the audience. We want this participant only.
-    if audience is not None and claims.get("aud") not in (audience, [audience]):
+    # PyJWT accepts a list that CONTAINS the audience. From other participants we
+    # want a token for this participant only.
+    if exact and audience is not None and claims.get("aud") not in (audience, [audience]):
         raise Deny(401, f"token is not aimed at this participant only: aud={claims.get('aud')}")
     return claims
 
@@ -99,8 +109,17 @@ def local_grant(assertion: str) -> dict:
     return claims
 
 
-def authenticate(path: str, authorization: str, proof: str | None) -> tuple[dict, dict | None, str]:
-    """Steps 1-5. Returns (claims, participant or None for own users, token)."""
+def authenticate_own_user(authorization: str, client_ip: str) -> dict:
+    """Internal path: own users, through the own app backend."""
+    if ipaddress.ip_address(client_ip) not in INTERNAL_NET:
+        raise Deny(401, "bearer tokens are only accepted from this participant's internal network")
+    token = authorization[len("Bearer "):]
+    # PyJWT checks that `aud` CONTAINS this gateway (the user token is also for the egress).
+    return verify(token, f"{SELF_ISSUER}/protocol/openid-connect/certs", SELF_ISSUER, GATEWAY_CLIENT_ID, exact=False)
+
+
+def authenticate(path: str, authorization: str, proof: str | None) -> tuple[dict, dict, str]:
+    """Other participants, steps 1-5. Returns (claims, participant, token)."""
     if not authorization.startswith("DPoP "):
         raise Deny(401, "a DPoP-bound token is required (Authorization: DPoP ...)")
     if not proof:
@@ -111,15 +130,12 @@ def authenticate(path: str, authorization: str, proof: str | None) -> tuple[dict
         issuer = jwt.decode(token, options={"verify_signature": False}).get("iss", "")
     except jwt.PyJWTError:
         raise Deny(401, "malformed token")
-    if issuer == SELF_ISSUER:
-        participant, jwks_uri = None, f"{SELF_ISSUER}/protocol/openid-connect/certs"
-    else:
-        participant = registry.participant_for_issuer(issuer)
-        if participant is None:
-            raise Deny(401, f"issuer not an active participant: {issuer}")
-        jwks_uri = participant["jwks_uri"]
+    participant = None if issuer == SELF_ISSUER else registry.participant_for_issuer(issuer)
+    if participant is None:
+        raise Deny(401, f"issuer not another active participant: {issuer}")
+    jwks_uri = participant["jwks_uri"]
 
-    claims = verify(token, jwks_uri, issuer, SELF_ISSUER)
+    claims = verify(token, jwks_uri, issuer, SELF_ISSUER, exact=True)
 
     jkt = (claims.get("cnf") or {}).get("jkt")
     if not jkt:
@@ -136,19 +152,20 @@ def authenticate(path: str, authorization: str, proof: str | None) -> tuple[dict
     return claims, participant, token
 
 
-def authorize(path: str, authorization: str, proof: str | None) -> dict:
+def authorize(path: str, authorization: str, proof: str | None, client_ip: str) -> dict:
     route = ROUTES.get(path)
     if route is None:
         raise Deny(404, "unknown route")
-    claims, participant, token = authenticate(path, authorization, proof)
 
-    # This participant's own users: roles from its own Keycloak decide.
-    if participant is None:
+    # This participant's own users (internal path): roles from its own Keycloak decide.
+    if authorization.startswith("Bearer "):
+        claims = authenticate_own_user(authorization, client_ip)
         roles = claims.get("realm_access", {}).get("roles", [])
         if route["local_role"] not in roles:
             raise Deny(403, f"missing role {route['local_role']}")
         return {"user": claims.get("preferred_username"), "home": SELF_PARTICIPANT, "mode": "local-user", "roles": roles}
 
+    claims, participant, token = authenticate(path, authorization, proof)
     identity = {"user": claims.get("preferred_username") or claims["sub"], "home": participant["id"]}
     if route["mode"] == "remote":
         # Any user of an active participant. Rules on the home participant's claims could go here.
@@ -166,7 +183,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             return self._send(200, {"status": "up"})
         try:
-            ctx = authorize(self.path, self.headers.get("Authorization", ""), self.headers.get("DPoP"))
+            ctx = authorize(self.path, self.headers.get("Authorization", ""), self.headers.get("DPoP"),
+                            self.client_address[0])
         except Deny as d:
             return self._send(d.status, {"error": d.reason})
         except requests.RequestException as e:

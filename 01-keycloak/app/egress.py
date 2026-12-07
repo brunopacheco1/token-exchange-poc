@@ -1,12 +1,16 @@
 """egress: the way OUT of one participant (egress-a, egress-b, ...).
 
-This participant's users call it, never another participant directly:
+Only this participant's app backend calls it (users never do), when a user
+calls ANOTHER participant:
 
     GET http://egress-a:8080/<target>/<path>      Authorization: Bearer <user token>
 
+Calls to this participant's own services do not come here: the app backend uses
+the internal path of its own gateway.
+
 For each request it:
-  1. Checks the user's token: issued by its own Keycloak, aimed at this egress only.
-  2. Looks up the target: itself, or an ENABLED participant in the Authority's registry.
+  1. Checks the user's token: issued by its own Keycloak, aimed at this egress.
+  2. Looks up the target: an ENABLED participant in the Authority's registry.
   3. Exchanges the user's token at its own Keycloak (RFC 8693 token exchange) for a
      token that is:
        - aimed at the target only (aud = target issuer): useless at any other participant,
@@ -15,11 +19,12 @@ For each request it:
      A new token for every request: the target accepts each token only once.
   4. Calls the target's gateway with that token and a fresh DPoP proof (RFC 9449).
 
-It listens only on this participant's user network (EGRESS_BIND), not on the
-dataspace network: nobody outside the participant can use it.
+It accepts calls only from this participant's internal app network
+(ALLOWED_NET, where app-X is): nobody outside the participant can use it.
 The DPoP private key is created at start and never leaves this process.
 """
 
+import ipaddress
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,11 +37,10 @@ from registry import CachedRegistry
 
 SELF_PARTICIPANT = os.environ["SELF_PARTICIPANT"]
 SELF_ISSUER = os.environ["SELF_ISSUER"]
-SELF_GATEWAY_URL = os.environ["SELF_GATEWAY_URL"]
 TOKEN_ENDPOINT = f"{SELF_ISSUER}/protocol/openid-connect/token"
 EGRESS_CLIENT_ID = os.environ["EGRESS_CLIENT_ID"]
 EGRESS_SECRET = os.environ["EGRESS_SECRET"]
-EGRESS_BIND = os.environ.get("EGRESS_BIND", "0.0.0.0")
+ALLOWED_NET = ipaddress.ip_network(os.environ["ALLOWED_NET"])  # the own app backend's network
 REGISTRY_TTL = float(os.environ.get("REGISTRY_TTL", "5"))
 
 registry = CachedRegistry(ttl=REGISTRY_TTL)
@@ -63,7 +67,7 @@ def check_user_token(token: str) -> dict:
 
 def resolve_target(target: str) -> dict:
     if target == SELF_PARTICIPANT:
-        return {"issuer": SELF_ISSUER, "gateway_url": SELF_GATEWAY_URL}
+        raise Deny(400, "own services are reached through the internal gateway path, not the egress")
     p = registry.participant_by_id(target)
     if p is None:
         raise Deny(403, f"target is not an active participant: {target}")
@@ -103,6 +107,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             return self._send(200, {"status": "up"})
         try:
+            if ipaddress.ip_address(self.client_address[0]) not in ALLOWED_NET:
+                raise Deny(403, "only this participant's app backend may use the egress")
             auth = self.headers.get("Authorization", "")
             if not auth.startswith("Bearer "):
                 raise Deny(401, "missing bearer token")
@@ -140,4 +146,4 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    ThreadingHTTPServer((EGRESS_BIND, 8080), Handler).serve_forever()
+    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
