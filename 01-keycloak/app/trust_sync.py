@@ -11,8 +11,8 @@ it keeps an identity provider (type "jwt-authorization-grant") in the local real
 It never deletes an identity provider: deleting would also delete the links
 of local users (local mode records). Disabling is enough to stop trust.
 
-Outbound (this participant's users going elsewhere). For every ENABLED
-participant, and for itself, it keeps:
+Outbound (this participant's users going elsewhere). For every other ENABLED
+participant it keeps:
   - a "target" client whose clientId is that participant's issuer URL,
   - an audience mapper on the egress client for that target.
 The egress client can then exchange a user's token for a token aimed at
@@ -35,7 +35,6 @@ KC_URL = os.environ["LOCAL_KC_URL"]
 REALM = os.environ["LOCAL_REALM"]
 SYNC_CLIENT_ID = os.environ.get("SYNC_CLIENT_ID", "trust-sync")
 SYNC_CLIENT_SECRET = os.environ["TRUST_SYNC_SECRET"]
-SELF_ISSUER = os.environ["SELF_ISSUER"]
 GATEWAY_CLIENT_ID = os.environ["GATEWAY_CLIENT_ID"]
 EGRESS_CLIENT_ID = os.environ["EGRESS_CLIENT_ID"]
 INTERVAL = float(os.environ.get("SYNC_INTERVAL", "5"))
@@ -87,7 +86,6 @@ def client_by_id(s: requests.Session, client_id: str) -> dict | None:
 def sync_targets(s: requests.Session, registry: list[dict]) -> None:
     """Outbound: one target client + one egress audience mapper per reachable participant."""
     targets = {p["id"]: p["issuer"] for p in registry if p["enabled"] and p["id"] != SELF_ID}
-    targets[SELF_ID] = SELF_ISSUER  # own users may always call their own participant
 
     for pid, issuer in targets.items():
         if client_by_id(s, issuer) is None:

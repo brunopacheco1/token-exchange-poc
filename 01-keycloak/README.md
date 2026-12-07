@@ -11,15 +11,16 @@ is supported (not preview), so no feature flag is needed.
 
 ## What runs
 
-Symmetric: every participant X (`a`, `b`, `c`) runs the same five containers.
+Symmetric: every participant X (`a`, `b`, `c`) runs the same six containers.
 
 | Container | What it is |
 |-----------|------------|
 | `kc-authority` | Authority. Registry of participants = Keycloak **Organizations** in realm `authority` (attributes `issuer`, `jwks_uri`, `gateway_url`; `enabled` = member or not). One registry client per participant. |
 | `kc-X` | Participant X's Keycloak, realm `X`. A linked and an unlinked user, local records for the linked users of the others, clients `app-X`, `egress-X`, `gateway-X`, `trust-sync`. |
 | `trust-sync-X` | Generic agent. Reads the registry. Inbound: an identity provider in `kc-X` per other participant. Outbound: a target client per participant, so `egress-X` can aim tokens at it. |
-| `egress-X` | The way **out**. X's users call `http://egress-X:8080/<target>/<path>`. It exchanges the user's token for a token valid **only at the target, only once, only with its own key** (DPoP), then calls the target's gateway. Listens only on `X-users`. |
-| `gateway-X` | The way **in**, in front of `service-X`. Checks the DPoP proof, the audience, one-time use and the registry. `/catalog` = remote mode, `/orders` = local mode. Port `127.0.0.1:8091` (a), `8092` (b), `8093` (c). |
+| `app-X` | Backend of X's application (**Backend-for-Frontend**). Users `POST /login`, get a session cookie, then call `http://app-X:8080/<target>/<path>`. The user's token stays here. Other participants: through `egress-X`. X's own services: through `gateway-X`'s internal path. |
+| `egress-X` | The way **out**. Only `app-X` calls it. It exchanges the user's token for a token valid **only at the target, only once, only with its own key** (DPoP), then calls the target's gateway. Accepts calls only from `X-apps`. |
+| `gateway-X` | The way **in**, in front of `service-X`. From other participants: checks the DPoP proof, the audience, one-time use and the registry. From `app-X` (own users): accepts the user's token, only from `X-apps`. `/catalog` = remote mode, `/orders` = local mode. Port `127.0.0.1:8091` (a), `8092` (b), `8093` (c). |
 | `service-X` | Dummy API on the internal network `X-internal`. Echoes the identity it received. |
 
 Users: `alice` (A), `bob` (B) and `chloe` (C) are **linked**: the other
@@ -33,14 +34,18 @@ Each container gets **only its own variables** from `.env` (see `compose.yaml`).
 
 ## How a call works (alice at A → B's `/orders`)
 
-1. alice logs in at kc-a with app-a. Her token is for `egress-a` only.
-2. app-a calls `egress-a/b/orders` with that token.
+1. alice logs in at `app-a` (the backend). The backend gets the token from kc-a
+   and keeps it; alice gets a session cookie. The token is for `egress-a` and
+   `gateway-a` only.
+2. alice calls `app-a/b/orders` with the cookie; `app-a` calls `egress-a/b/orders` with the token.
 3. egress-a exchanges it at kc-a (RFC 8693) with a DPoP proof. It gets a token
    with `aud` = kc-b's issuer only, bound to egress-a's key.
 4. egress-a calls `gateway-b/orders` with that token and a fresh DPoP proof.
 5. gateway-b checks issuer (registry), signature, audience, proof, one-time use.
    In local mode it trades the token at kc-b (RFC 7523, once) for B's roles.
 6. service-b gets alice's identity and B's roles.
+
+alice calling A's own `/orders`: `app-a` → `gateway-a` (internal path, on `a-apps`) → `service-a`.
 
 ## Run
 
@@ -72,20 +77,21 @@ docker compose --profile tests down -v
 
 Pair tests (T3–T6) run for every ordered pair: a→b and b→a, then, after C
 joins, a→c, b→c, c→a, c→b. See [docs/scenario.md](../docs/scenario.md).
-Every user call goes through the home egress. For the replay tests the test
-script also plays egress-a (it gets real bound tokens) and then an attacker.
+Every user logs in at the home app backend and calls with the session cookie.
+For the replay tests the test script also plays A's app backend and egress-a
+(it gets real tokens) and then an attacker.
 
-Result of a clean run on 2026-12-07 (all containers recreated): **52/52 checks pass**.
+Result of a clean run on 2026-12-07 (all containers recreated): **53/53 checks pass**, and again on the same stack.
 
 | ID | What | Runs for | Result |
 |----|------|----------|--------|
-| T1 | every user gets a token with home issuer, aimed at the home egress only | 6 users | pass |
+| T1 | every user logs in at the home app backend; token: home issuer, for the home egress and gateway only | 6 users | pass |
 | T2 | each service is not reachable without its gateway | a, b, c | pass |
 | T3 | unlinked user → target `/catalog` (remote) = 200 | 6 pairs | pass |
 | T4 | unlinked user → target `/orders` (local) = 403 | 6 pairs | pass |
 | T5 | linked user → target `/orders` (local) = 200 | 6 pairs | pass |
 | T6 | target service sees user, home, local record, target's roles | 6 pairs | pass |
-| T7 | own users at own gateway, both endpoints = 200 | a, b, c | pass |
+| T7 | own users at own gateway (internal path), both endpoints = 200 | a, b, c | pass |
 | T8 | issuer that is not a participant → 401 | every gateway | pass |
 | T9 | Authority disables A → A's users 401 at B and C; B ↔ C still 200 | – | pass |
 | T10 | B disables alice@a → B `/orders` 403, B `/catalog` 200, C `/orders` 200 | – | pass |
@@ -97,7 +103,8 @@ Result of a clean run on 2026-12-07 (all containers recreated): **52/52 checks p
 | T16 | same token, new proof → first 200, second 401 | – | pass |
 | T17 | stolen bound token, proof by another key → 401 | – | pass |
 | T18 | user's login token sent to another gateway → 401 | – | pass |
-| T19 | egress-a not reachable from the dataspace network | – | pass |
+| T19 | egress-a refuses callers outside `a-apps` (valid user token from the dataspace → 403) | – | pass |
+| T20 | bearer token at gateway-a from outside → 401; app-a without a session → 401 | – | pass |
 
 A full run takes several minutes on a laptop: four Keycloaks start, and the
 tests wait for registry changes to propagate (about 12 s each time).
@@ -116,7 +123,7 @@ so they can run again on the same stack.
    - every `trust-sync` creates the identity provider and adds it to its
      gateway client, so local mode works too (once a local record exists).
 
-The new participant runs the same generic `trust-sync`, egress and gateway,
+The new participant runs the same generic `trust-sync`, app backend, egress and gateway,
 pointed at the Authority. It configures nothing per peer.
 
 ## Things learned while building
@@ -140,8 +147,12 @@ pointed at the Authority. It configures nothing per peer.
   client per target, with the target's **issuer URL as client id**. The
   exchanged token then has `aud` = kc-b's issuer, which kc-b's JWT grant accepts
   by default.
-- **Token exchange needs a confidential client.** Public clients (app-a) cannot
-  do it: hence the egress.
+- **Token exchange needs a confidential client.** Public clients (a browser app)
+  cannot do it: hence a server-side egress.
+- **Two clients for one backend path.** `app-X` (login) and `egress-X` (exchange)
+  are separate Keycloak clients. The exchange may only aim at audiences the
+  requesting client's own settings provide; if `app-X` did both, every login
+  token would carry every target's audience.
 - **kc-b does not check DPoP on a JWT grant assertion.** It accepted a
   DPoP-bound token without a proof. The gateway must check the proof first.
 - **Linked users can be imported before the IdP exists:** `federatedIdentities`
@@ -152,7 +163,8 @@ pointed at the Authority. It configures nothing per peer.
 
 ## Test-only shortcuts (do not copy to production)
 
-- Password grant on `app-a`, `app-b`, `app-c` (no browser in tests).
+- Password grant at the app backends' `/login` (no browser in tests). A real app uses the authorization code flow.
+- Sessions are in memory, per app backend instance.
 - HTTP, no TLS. Dev mode Keycloak with H2 database.
 - Secrets in `.env.example`.
 - `trust-sync`, egress and gateway read the registry through the Admin API with a

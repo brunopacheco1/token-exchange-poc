@@ -20,14 +20,15 @@
   "clients": [
     {
       "clientId": "app-b",
-      "name": "Participant B application",
-      "description": "Public client. Password grant is enabled only so the tests can log in without a browser.",
+      "name": "Participant B application (backend)",
+      "description": "Confidential client of the app backend (Backend-for-Frontend): users log in through it, their tokens stay on the server. Password grant is enabled only so the tests can log in without a browser.",
       "enabled": true,
-      "publicClient": true,
+      "publicClient": false,
+      "secret": "${APP_B_SECRET}",
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": true,
       "redirectUris": [
-        "http://localhost/*"
+        "http://app-b:8080/*"
       ],
       "fullScopeAllowed": false,
       "protocolMappers": [
@@ -37,6 +38,16 @@
           "protocolMapper": "oidc-audience-mapper",
           "config": {
             "included.client.audience": "egress-b",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        },
+        {
+          "name": "audience-gateway-b",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "gateway-b",
             "access.token.claim": "true",
             "id.token.claim": "false"
           }

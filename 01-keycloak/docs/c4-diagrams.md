@@ -28,16 +28,20 @@ grey = software system shown collapsed, dashed box = system boundary (one per or
   participants). B's own Keycloak says *which foreign users* B knows locally
   (local mode only).
 - **Same software at every participant.** A, B and C each run Keycloak,
-  `trust-sync`, an egress (way out), a gateway (way in) and a service. The view
+  `trust-sync`, an app backend, an egress (way out), a gateway (way in) and a service. The view
   shows A as home and B as target; calls go both ways and between every pair.
   A's way in and all of C are collapsed (grey): same containers.
+- **App backend (Backend-for-Frontend).** Users log in at `app-a` and get a
+  session cookie; their token stays in the backend. `app-a` calls `egress-a` for
+  other participants, and A's own gateway (internal path) for A's services.
 - **No token replay.** A user's token never leaves A: `egress-a` exchanges it
   for a token aimed at B only, bound to its DPoP key, used once. B's gateway
   checks the proof, the audience and one-time use.
 - Every egress, gateway and `trust-sync` reads the registry (the two shared
   lines at the top and bottom).
 - Each service is on a network only its own gateway can reach (test T2). Each
-  egress is on a network only its own users can reach (test T19).
+  egress, and each gateway's internal path, is on a network only its own app
+  backend can reach (tests T19, T20).
 
 ## 2. Dynamic diagrams
 
@@ -74,5 +78,6 @@ kc-b refuses the grant and the gateway answers 403.
 kc-b does not check the DPoP binding itself: the gateway does it in step 8,
 before step 9.
 
-A user of B (bob) calling B goes through `egress-b` too: the user token is exchanged
-for one aimed at B, and the gateway checks it with kc-b's keys and roles (test T7).
+A user of B (bob) calling B's own services does not use the egress: `app-b`
+calls `gateway-b`'s internal path with the user's token, and the gateway checks
+it with kc-b's keys and roles (test T7).

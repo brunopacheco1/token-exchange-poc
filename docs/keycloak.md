@@ -1,6 +1,6 @@
 # PoC 1 – Multiple Keycloaks with a central Authority
 
-Folder: [`01-keycloak/`](../01-keycloak/README.md) – built, 52/52 checks pass: T1–T19, pair tests for every pair of A, B, C (Keycloak 26.8.2).
+Folder: [`01-keycloak/`](../01-keycloak/README.md) – built, 53/53 checks pass: T1–T20, pair tests for every pair of A, B, C (Keycloak 26.8.2).
 
 Implements both trust modes of [scenario.md](scenario.md), **remote** and
 **local**, side by side, with **no token replay**.
@@ -20,31 +20,34 @@ Implements both trust modes of [scenario.md](scenario.md), **remote** and
 | 2026-12-06 | D6 | Registry = Keycloak **Organizations** in the `authority` realm. | `enabled` = member or not; attributes `issuer`, `jwks_uri`, `gateway_url`. |
 | 2026-12-06 | ~~D7~~ | ~~User tokens carry one dataspace-wide audience.~~ | **Replaced by D11**: it let a token be replayed at any participant. |
 | 2026-12-06 | D8 | Egress and gateway = small Python services; the gateway forwards identity as headers. | Simple to read. Each service is on an internal network only. |
-| 2026-12-06 | D9 | **Symmetric**: A, B and C each run Keycloak, trust-sync, egress, gateway and service. C is a real Keycloak. | Every participant is home and target. Tests cover every pair. |
+| 2026-12-06 | D9 | **Symmetric**: A, B and C each run Keycloak, trust-sync, app backend, egress, gateway and service. C is a real Keycloak. | Every participant is home and target. Tests cover every pair. |
 | 2026-12-06 | D10 | **Secrets per service**: each container gets only its own variables; one registry client per participant. | A leaked secret of B does not expose A or C. |
-| 2026-12-06 | D11 | **No token replay**: identity chaining (RFC 8693 at home, RFC 7523 at target) + DPoP (RFC 9449) + one-time tokens. | A token works at one participant, once, and only with the egress's private key. Tests T13–T19. |
+| 2026-12-06 | D11 | **No token replay**: identity chaining (RFC 8693 at home, RFC 7523 at target) + DPoP (RFC 9449) + one-time tokens. | A token works at one participant, once, and only with the egress's private key. Tests T13–T20. |
 | 2026-12-06 | D12 | **Separate egress and gateway** per participant (way out / way in). | Different sides, different secrets: a bug in the gateway (faces the dataspace) does not expose the egress key. |
+| 2026-12-07 | D13 | **App backend (Backend-for-Frontend)**, separate from the egress. Users log in at `app-X` and get a session cookie; their tokens stay in the backend. | No token in the browser. `app-X` calls `egress-X` for other participants, and its own `gateway-X` (internal path) for its own services. |
+| 2026-12-07 | D14 | **One gateway, two ways in**: DPoP tokens from other participants (dataspace network), and own users' tokens from `app-X` (internal app network only). | Same authorization rules for both. A bearer token is refused from anywhere but the own app network. |
 
 ## Components
 
 All in one `docker compose`. Each Keycloak is its own container, with its
 own issuer and keys (real cross-domain trust, not just cross-realm).
-Every participant X (`a`, `b`, `c`) runs the **same five containers**:
+Every participant X (`a`, `b`, `c`) runs the **same six containers**:
 
 | Container | Role |
 |-----------|------|
 | `kc-X` | X's IdP. Realm `X`. Its users, local records for linked users of the others, clients `app-X`, `egress-X`, `gateway-X`, `trust-sync`, and one **target client** per reachable participant. |
 | `trust-sync-X` | Generic agent. Reads the registry. **Inbound**: creates / enables / disables identity providers in `kc-X` and keeps `gateway-X`'s allowed list. **Outbound**: creates a target client per participant and the matching audience mapper on `egress-X`. |
-| `egress-X` | The way **out**. X's users call `egress-X/<target>/<path>`. Exchanges the user's token for a one-target, DPoP-bound token and calls the target's gateway. Listens only on `X-users`. |
-| `gateway-X` | The way **in**. Checks DPoP proof, audience, one-time use, registry. Routes `/catalog` (remote mode) and `/orders` (local mode) to `service-X`. Port `809N` on localhost (a=8091, b=8092, c=8093). |
+| `app-X` | Backend of X's application (**Backend-for-Frontend**). Users log in here and get a session cookie; their tokens stay here. Calls `egress-X` for other participants, and `gateway-X` (internal path) for X's own services. |
+| `egress-X` | The way **out**. Only `app-X` calls it: `egress-X/<target>/<path>`. Exchanges the user's token for a one-target, DPoP-bound token and calls the target's gateway. Accepts calls only from `X-apps`. |
+| `gateway-X` | The way **in**, two paths: DPoP tokens from other participants (checks proof, audience, one-time use, registry), and own users' tokens from `app-X` (only from `X-apps`). Routes `/catalog` (remote mode) and `/orders` (local mode) to `service-X`. Port `809N` on localhost (a=8091, b=8092, c=8093). |
 | `service-X` | Dummy API. Returns the identity and roles it receives. Only on the internal network `X-internal`. |
 
 Plus `kc-authority`: the Authority. Holds the **participant registry**
 (Organizations): per participant, issuer URL, JWKS URL and gateway URL. One
 registry client per participant (`registry-reader-X`).
 
-Networks: `dataspace` (between participants), `X-users` (X's users → `egress-X`),
-`X-internal` (`gateway-X` → `service-X`).
+Networks: `dataspace` (between participants), `X-users` (X's users → `app-X`),
+`X-apps` (`app-X` → `kc-X`, `egress-X`, `gateway-X`), `X-internal` (`gateway-X` → `service-X`).
 
 ## No token replay – how
 
@@ -54,17 +57,19 @@ Networks: `dataspace` (between participants), `X-users` (X's users → `egress-X
 | Someone steals a token in transit | The token is **DPoP-bound** (`cnf.jkt`) to egress-a's key. Without a proof signed by that key it is refused. | T14, T17 |
 | Someone captures a whole request and sends it again | Each DPoP proof is for one method + URL + token (`htm`, `htu`, `ath`), at most 60 s old, and **used once** (`jti`). | T15 |
 | The token is sent again with a fresh proof | Every token is **used once** at the gateway (token `jti`), and once at kc-b (JWT grant reuse off). egress-a gets a new token per request. | T16 |
-| alice's login token leaks inside A | Its audience is **`egress-a` only**. Gateways refuse it, and only `egress-a` (with its secret) can exchange it. | T18 |
-| Someone outside A uses egress-a with a stolen login token | egress-a listens only on `a-users`, not on the dataspace network. | T19 |
+| alice's login token leaks | It **never reaches the browser**: it stays in `app-a`. Its audience is `egress-a` and `gateway-a` only, so other gateways refuse it. | T18 |
+| Someone uses egress-a or the internal path with a stolen login token | `egress-a` and `gateway-a`'s internal path accept calls only from `a-apps` (where `app-a` is). Users have no route there; from the dataspace both refuse. | T19, T20 |
+| Someone calls `app-a` without logging in | No valid session cookie → 401. | T20 |
 
 Limits, on purpose for a PoC:
 - The one-time memory (proof and token `jti`) is per gateway instance, in memory.
   Several instances need a shared store.
 - The DPoP key of each egress is created at start and kept in memory.
-- Inside A, the hop alice → `egress-a` is a plain bearer token. It cannot be
-  DPoP-bound *and* exchanged by `egress-a`: Keycloak only accepts a DPoP-bound
-  subject token from the client it was issued to. Its narrow audience and
-  the private network limit the damage.
+- Sessions are in memory, per app backend instance.
+- Inside A, the hops `app-a` → `egress-a` and `app-a` → `gateway-a` carry the
+  user's token as a plain bearer token, on the private `a-apps` network. It
+  cannot be DPoP-bound *and* exchanged by `egress-a`: Keycloak only accepts a
+  DPoP-bound subject token from the client it was issued to.
 
 ## Trust anchoring – how a participant joins
 
@@ -81,13 +86,28 @@ involving C. Removal works the same way in reverse (T9): disable the
 Organization. The other participants' egress can then no longer aim tokens at
 it, and their gateways refuse its tokens.
 
+## App backend logic
+
+```
+POST /login (username, password)  ──▶ token from kc-X (client app-X), kept in the backend ──▶ session cookie
+GET /<target>/<path> + cookie
+│
+├─ no valid session                ──▶ 401
+├─ target = X itself               ──▶ gateway-X (internal path), Bearer <user token>
+└─ target = another participant    ──▶ egress-X/<target>/<path>,  Bearer <user token>
+```
+
+Test-only shortcut: `/login` uses the password grant. A real app uses the
+authorization code flow (redirect to kc-X).
+
 ## Egress logic
 
 ```
-GET /<target>/<path>, Bearer <user token>          (only reachable from X-users)
+GET /<target>/<path>, Bearer <user token>          (from app-X)
 │
-├─ user token: issuer = own Keycloak, aud = egress-X only, signature, exp  ──fail──▶ 401
-├─ target = self, or ENABLED participant in the registry                    ──no────▶ 403
+├─ caller not on X-apps                                                       ──▶ 403
+├─ user token: issuer = own Keycloak, aud contains egress-X, signature, exp  ──fail──▶ 401
+├─ target = ENABLED participant in the registry (not X itself)               ──no────▶ 403
 ├─ token exchange at own Keycloak (RFC 8693), with a DPoP proof:
 │     audience = target issuer  ──▶  token aimed at the target, bound to the egress key
 └─ GET <target gateway>/<path>, Authorization: DPoP <token>, DPoP: <fresh proof>
@@ -96,15 +116,20 @@ GET /<target>/<path>, Bearer <user token>          (only reachable from X-users)
 ## Gateway logic
 
 ```
-GET /<path>, Authorization: DPoP <token>, DPoP: <proof>
+GET /<path>, Authorization: Bearer <user token>    (internal path: own users, from app-X)
 │
-├─ no DPoP scheme or no proof                                     ──▶ 401
-├─ issuer = own Keycloak, or ENABLED participant in the registry  ──no──▶ 401
+├─ caller not on X-apps                                           ──▶ 401
+├─ issuer = own Keycloak, signature, exp, aud contains gateway-X  ──fail──▶ 401
+└─ own roles decide ──▶ forward
+
+GET /<path>, Authorization: DPoP <token>, DPoP: <proof>   (other participants)
+│
+├─ no proof                                                       ──▶ 401
+├─ issuer = ENABLED participant in the registry, not X itself     ──no──▶ 401
 ├─ signature (issuer's JWKS), exp, aud = exactly own issuer       ──fail──▶ 401
 ├─ proof: key = token's cnf.jkt, htm, htu, ath, age, never seen   ──fail──▶ 401
 ├─ token jti never seen (one token per request)                   ──fail──▶ 401
 │
-├─ own user?  ──yes──▶ own roles decide ──▶ forward
 └─ which mode is this endpoint?
      ├─ remote (/catalog): authorize on A's claims ──▶ forward
      └─ local  (/orders):  JWT Authorization Grant at kc-b with the token
@@ -124,16 +149,18 @@ after the gateway has checked the proof.
 ```mermaid
 sequenceDiagram
     actor anna
-    participant appA as app-a
+    participant appA as app-a (backend)
     participant KA as kc-a
     participant EA as egress-a
     participant GW as gateway-b
     participant AUTH as kc-authority
     participant SB as service-b
 
-    anna->>appA: use catalog
+    anna->>appA: log in
     appA->>KA: login
-    KA-->>appA: T_A (aud = egress-a only)
+    KA-->>appA: T_A (aud = egress-a, gateway-a), kept in the backend
+    appA-->>anna: session cookie
+    anna->>appA: GET /b/catalog + cookie
     appA->>EA: GET /b/catalog, Bearer T_A
     EA->>AUTH: registry (cached): B active, gateway URL
     EA->>KA: token exchange (subject T_A, audience = kc-b issuer) + DPoP proof
@@ -145,6 +172,7 @@ sequenceDiagram
     SB-->>GW: 200
     GW-->>EA: 200
     EA-->>appA: 200
+    appA-->>anna: 200
 ```
 
 ### Local mode – alice calls B's `/orders`
@@ -152,16 +180,18 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     actor alice
-    participant appA as app-a
+    participant appA as app-a (backend)
     participant KA as kc-a
     participant EA as egress-a
     participant GW as gateway-b
     participant KB as kc-b
     participant SB as service-b
 
-    alice->>appA: use orders
+    alice->>appA: log in
     appA->>KA: login
-    KA-->>appA: T_A (aud = egress-a only)
+    KA-->>appA: T_A (aud = egress-a, gateway-a), kept in the backend
+    appA-->>alice: session cookie
+    alice->>appA: GET /b/orders + cookie
     appA->>EA: GET /b/orders, Bearer T_A
     EA->>KA: token exchange + DPoP proof
     KA-->>EA: T_A→B (aud = kc-b only, DPoP-bound)
@@ -174,6 +204,7 @@ sequenceDiagram
     SB-->>GW: 200
     GW-->>EA: 200
     EA-->>appA: 200
+    appA-->>alice: 200
 ```
 
 For anna the grant fails (no linked record), so the gateway returns 403 (T4).
