@@ -1,6 +1,6 @@
 # PoC 1 – Multiple Keycloaks with a central Authority
 
-Folder: [`01-keycloak/`](../01-keycloak/README.md) – built, 53/53 checks pass: T1–T20, pair tests for every pair of A, B, C (Keycloak 26.8.2).
+Folder: [`01-keycloak/`](../01-keycloak/README.md) – built, 53/53 checks pass: T1–T20, pair tests for every pair of A, B, C (Keycloak 26.8.4).
 
 Implements both trust modes of [scenario.md](scenario.md), **remote** and
 **local**, side by side, with **no token replay**.
@@ -211,7 +211,8 @@ For anna the grant fails (no linked record), so the gateway returns 403 (T4).
 
 ## Which Keycloak features
 
-Checked against the Keycloak 26.8.2 docs and code, and tested on 26.8.2:
+Checked against the Keycloak 26.8.2 docs and code, and tested on 26.8.2. All tests
+pass again on 26.8.4:
 
 | Step | Feature | Status in 26.8.2 |
 |------|---------|------------------|
@@ -274,8 +275,13 @@ an issuer that is not in the registry, with a valid DPoP proof.
    registry, or trust members before joining, is a policy for the Authority.
 5. **Local record creation in real life** (invite by B's admin, or automatic
    on first visit) is still open – see [scenario.md](scenario.md).
-6. **Revocation delay** is ≤ registry cache (5 s) + sync interval (5 s). No
-   token is reused, so a local block (T10) applies to the next request.
+6. **Revocation delay** is ≤ registry cache (5 s) + sync interval (5 s). Measured
+   at a gateway: about 5 s. No token is reused, so a local block (T10) applies to
+   the next request.
+7. **The Authority must be online.** It is not in the request path, but when it is
+   down, egress and gateway cannot refresh the registry: after about 5 s every call
+   between participants fails with 503 (measured). They fail closed, on purpose.
+   [PoC 2](openid-federation.md) tests signed statements as an answer.
 
 ## Sources
 

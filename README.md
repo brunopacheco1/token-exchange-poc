@@ -24,7 +24,8 @@ Each folder in this repository implements **the same scenario** with a
 │   ├── scenario.md    – the common scenario and the tests every PoC must pass
 │   ├── concepts.md    – terms, standards and trust models
 │   ├── keycloak.md    – design of the first PoC (multiple Keycloaks)
-│   └── ROADMAP.md     – technologies we could try next
+│   ├── openid-federation.md – plan for the second PoC
+│   └── ROADMAP.md     – technologies we could try next, and the comparison table
 └── 01-keycloak/       – first PoC: Authority registry + participant Keycloaks + app backend, egress, gateway
     └── docs/          – C4 diagrams (editable .drawio.svg) and Keycloak options comparison
 ```
@@ -33,7 +34,8 @@ Each folder in this repository implements **the same scenario** with a
 
 | # | Folder         | Technology                                  | Status   |
 |---|----------------|---------------------------------------------|----------|
-| 1 | `01-keycloak/` | Keycloak 26.8.2: Authority registry + participants A, B, C (each with Keycloak, trust-sync, app backend, egress, gateway, service); no token replay (identity chaining + DPoP) | Built – 53/53 checks pass (T1–T20, every pair) |
+| 1 | `01-keycloak/` | Keycloak 26.8.4: Authority registry + participants A, B, C (each with Keycloak, trust-sync, app backend, egress, gateway, service); no token replay (identity chaining + DPoP) | Built – 53/53 checks pass (T1–T20, every pair) |
+| 2 | `02-openid-federation/` | OpenID Federation 1.0: signed trust chains replace the registry | Planned – see [the plan](docs/openid-federation.md) |
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for other candidates.
 
