@@ -286,6 +286,8 @@ class Outage(Base):
             with self.assertRaises(Unavailable):
                 self.f.participant_for_issuer(A)
             self.assertEqual(self.f.participants(), [])
+            with self.assertRaises(Unavailable):  # not None: that would mean "not a member"
+                self.f.participant_by_id("a")
 
     def test_member_down_stays_until_expiry(self):
         self.f.participant_for_issuer(A)

@@ -137,28 +137,37 @@ class Federation:
             return self._resolve(issuer)
 
     def participant_by_id(self, participant_id: str) -> dict | None:
-        found = [p for p in self.participants() if p["id"] == participant_id]
+        """The member with this short name, or None. Raises Unavailable if we cannot know."""
+        members, undecided = self._all()
+        found = [p for p in members if p["id"] == participant_id]
+        if not found and undecided:  # it may be one of those: "cannot check" is not "not a member"
+            raise Unavailable(f"cannot check whether '{participant_id}' is a member: {undecided[0]}")
         return found[0] if found else None
 
     def participants(self) -> list[dict]:
-        """All current members. Raises Unavailable if we cannot know."""
+        """All current members. Raises Unavailable if the member list was never received."""
+        return self._all()[0]
+
+    # --- internals ----------------------------------------------------------------------
+
+    def _all(self) -> tuple[list[dict], list[str]]:
+        """The members with a valid chain, and why others could not be checked."""
         with self._lock:
             self._refresh_list()
             # Also re-check members that left the list: their statement decides, not the (unsigned) list.
-            members = []
+            members, undecided = [], []
             for entity_id in dict.fromkeys([*self._listed, *self._members]):
                 try:
                     members.append(self._resolve(entity_id))
                 except Unavailable as e:
-                    log(str(e))  # this one only; the others are still usable
+                    undecided.append(str(e))  # this one only; the others are still usable
+                    log(str(e))
             members = [m for m in members if m]
             names = [m["id"] for m in members]
             for name in {n for n in names if names.count(n) > 1}:
                 log(f"several members are called '{name}': ignoring all of them")
                 members = [m for m in members if m["id"] != name]
-            return members
-
-    # --- internals ----------------------------------------------------------------------
+            return members, undecided
 
     def _anchor_config(self) -> dict | None:
         """The Authority's Entity Configuration if the Authority answers now, else None."""

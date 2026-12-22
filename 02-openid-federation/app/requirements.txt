@@ -1,0 +1,2 @@
+pyjwt[crypto]==2.15.1
+requests==2.34.2

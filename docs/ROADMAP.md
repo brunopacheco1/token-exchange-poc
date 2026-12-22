@@ -26,8 +26,9 @@ product docs before starting that PoC.
   the Authority's issuer.
 - Compares: hub vs. trust list with the same product.
 
-### 3. OpenID Federation 1.0 – next
-- Folder: `02-openid-federation/` (not built yet). Plan: [openid-federation.md](openid-federation.md).
+### 3. OpenID Federation 1.0 – in progress
+- Folder: [`02-openid-federation/`](../02-openid-federation/README.md). Design: [openid-federation.md](openid-federation.md).
+- Status: built except TLS, 64/64 checks pass (T1–T25).
 - The Authority is a **Trust Anchor**. Participants publish signed entity
   statements. B resolves a trust chain to A at runtime.
 - Closest standard to "an authority that binds all participants".
@@ -69,16 +70,16 @@ product docs before starting that PoC.
 
 One column per PoC. Values are measured, or come from the PoC's own docs.
 
-| Criterion | Question | 1. Keycloak registry |
-|-----------|----------|----------------------|
-| Tests passed | Which of T1–T20 pass? | All: 53/53 checks, every pair of A, B, C |
-| Trust modes | Remote, local, or both at the same time? | Both, chosen per endpoint |
-| Runtime dependency | Must the Authority be online for each request? | **Almost.** The registry is cached for 5 s. With the Authority down, calls between participants fail (503) after about 5 s; own users at their own services still work |
-| Onboarding cost | What changes when participant C joins? | One entry at the Authority, plus a registry client and secret for C. Nothing at A or B. Local mode also needs a local record per user |
-| Revocation | How fast does removing A take effect (T9)? Can B block one user (T10)? | A: about 5 s at B's gateway (measured three times, ≤ 10 s by design). One user: yes, from the next request, local mode only |
-| User provisioning | Does B need a local copy of alice? | Remote mode: no. Local mode: yes, a linked record without a password |
-| Maturity | RFC / draft / preview / experimental? | RFCs 8693, 7523 and 9449, all supported in Keycloak. Combining 8693 + 7523 is an IETF draft. The registry format is our own |
-| Effort | Lines of config + code, time to build. | 885 lines of Python, 417 of Compose, 810 of realm config, 472 of tests. Time to build was not recorded |
+| Criterion | Question | 1. Keycloak registry | 2. OpenID Federation |
+|-----------|----------|----------------------|----------------------|
+| Tests passed | Which of T1–T20 pass? | All: 53/53 checks, every pair of A, B, C | T1–T20: all, the same 53 checks (T4 and T10 stricter). Plus 11 checks for T21–T25 and the resolver |
+| Trust modes | Remote, local, or both at the same time? | Both, chosen per endpoint | Both, chosen per endpoint |
+| Runtime dependency | Must the Authority be online for each request? | **Almost.** The registry is cached for 5 s. With the Authority down, calls between participants fail (503) after about 5 s; own users at their own services still work | **No, for up to 10 min.** Known members keep working until their statements expire, then calls between participants fail (503). Tested with 60 s statements |
+| Onboarding cost | What changes when participant C joins? | One entry at the Authority, plus a registry client and secret for C. Nothing at A or B. Local mode also needs a local record per user | One entry at the Authority: address, public key, short name. C gets the Authority's public key. No password. Nothing at A or B. Local mode as in PoC 1 |
+| Revocation | How fast does removing A take effect (T9)? Can B block one user (T10)? | A: about 5 s at B's gateway (measured three times, ≤ 10 s by design). One user: yes, from the next request, local mode only | A: 3–5 s at B's gateway (measured three times). **Up to 10 min if B cannot reach the Authority** (accepted, P3). One user: same as PoC 1 |
+| User provisioning | Does B need a local copy of alice? | Remote mode: no. Local mode: yes, a linked record without a password | Same as PoC 1 |
+| Maturity | RFC / draft / preview / experimental? | RFCs 8693, 7523 and 9449, all supported in Keycloak. Combining 8693 + 7523 is an IETF draft. The registry format is our own | OpenID Federation 1.0 is final (February 2026), but Keycloak does not support it: we wrote the resolver and a service in front of Keycloak. LightHouse is at 0.24. The rest as in PoC 1. **No TLS yet, which the spec requires** |
+| Effort | Lines of config + code, time to build. | 885 lines of Python, 417 of Compose, 810 of realm config, 472 of tests. Time to build was not recorded | 1,292 lines of Python, 512 of Compose, 672 of realm config, 1,001 of tests. About 60 % of the Python is unchanged from PoC 1. Time to build was not recorded |
 
 The Authority-down and removal values were measured on 2026-12-22, for calls
 from A to B's `/catalog`, with the default 5 s cache and 5 s sync interval.
