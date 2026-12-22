@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start the stack, run tests T1-T19, print the result.
+# Start the stack, run tests T1-T20, print the result.
 # Usage: ./run-tests.sh          (keeps the stack running afterwards)
 #        ./run-tests.sh --down   (stops and removes it afterwards)
 set -euo pipefail

@@ -10,11 +10,11 @@ Three participants with the **same setup**. Every participant is both a home
 | Actor | Role |
 |-------|------|
 | **Authority** | Runs the dataspace. Decides who is a participant. Root of trust. |
-| **Participant A, B, C** | Each has its own identity provider (IdP), a business service, an **egress** (the way out), an auth **gateway** in front of the service (the way in), and a **trust-sync** agent. |
+| **Participant A, B, C** | Each has its own identity provider (IdP), an **app backend**, a business service, an **egress** (the way out), an auth **gateway** in front of the service (the way in), and a **trust-sync** agent. |
 | **alice (A), bob (B), chloe (C)** | "Linked" users: the **other** participants have a local record for them, with a local role. |
 | **anna (A), ben (B), carl (C)** | "Unlinked" users: no other participant knows them. |
-| **app-X** | Client application of participant X. Its users log in with it. |
-| **egress-X** | X's way out. X's users call other participants only through it. Turns the user's token into a token for **one** target, bound to its own key. |
+| **app-X** | Backend of participant X's application (Backend-for-Frontend). Users log in there and get a session; their tokens stay in the backend. |
+| **egress-X** | X's way out. app-X calls other participants only through it. Turns the user's token into a token for **one** target, bound to its own key. |
 | **gateway-X** | X's way in: auth gateway in front of service-X. Does all authn/authz for X. |
 
 At the start A and B are members. **C runs but is not a member yet**: it joins
@@ -26,6 +26,7 @@ The story below uses A → B as the example. It holds for **every pair**.
 
 1. alice or anna logs in at **A's IdP**. Only A knows their passwords.
 2. Through app-a, they call **service-b**: app-a → **egress-a** → **gateway-b** → service-b.
+   (For A's own services: app-a → **gateway-a** → service-a, on A's internal network.)
    egress-a gets a token from A's IdP that is valid **only at B**, only once,
    and only together with egress-a's private key.
 3. B trusts the user **because A vouches for them** and **A is a participant**
@@ -65,8 +66,9 @@ A token must not work anywhere it was not meant for, nor twice:
   is useless without the private key.
 - Every request carries a **one-time proof**. A captured request cannot be sent again.
 - A token is **used once**. The sender gets a new one for every request.
-- The user's own login token is valid **only at the home participant's egress**.
-  If it leaks, it is useless at other participants.
+- The user's own login token **stays in the home app backend**; the user only
+  holds a session cookie. The token is valid only at the home egress and gateway,
+  so even if it leaks it is useless at other participants.
 
 ## Trust anchoring (adding a participant)
 
@@ -78,13 +80,13 @@ C by hand. Every participant gets trust in the others from the Authority
 ## Tests (each PoC must automate these)
 
 "Home → target" means: a user of the home participant calls the target, through
-the home's egress and the target's gateway.
+the home's app backend and egress, and the target's gateway.
 Pair tests (T3–T6) run for **every ordered pair**: A→B, B→A, and after C joins
 A→C, B→C, C→A, C→B.
 
 | ID  | Who | Call | Expected |
 |-----|-----|------|----------|
-| T1  | every user | Gets a token from their home IdP | Token with the home issuer, valid only at the home egress |
+| T1  | every user | Logs in at the home app backend | Session; the token stays in the backend, with the home issuer, valid only at the home egress and gateway |
 | T2  | – | Calls each service directly, skipping its gateway | Not reachable |
 | T3  | unlinked user (anna, ben, carl) | Target's `/catalog` (remote) | 200 |
 | T4  | unlinked user | Target's `/orders` (local) | 403 – target does not know them |
@@ -102,7 +104,8 @@ A→C, B→C, C→A, C→B.
 | T16 | attacker | Same token again, with a new valid proof | First 200, second 401 |
 | T17 | attacker | Stolen bound token, proof signed with another key | 401 |
 | T18 | attacker | User's own login token sent to another participant | 401 |
-| T19 | outsider | Calls A's egress from the dataspace network | Not reachable |
+| T19 | outsider | Calls A's egress from the dataspace network, with a valid user token of A | Refused (403) |
+| T20 | outsider | Bearer token at A's gateway from outside; call to A's app backend without a session | 401 |
 
 \* T10 shows the difference between the modes on purpose, and that a local block
 is local: other participants are not affected. If B wants a local
@@ -129,6 +132,7 @@ too. Open question below.
 | 2026-12-06 | **Symmetric setup**: A, B and C each run an IdP, trust-sync, gateway and service. Tests run for every pair. |
 | 2026-12-06 | **No token replay** (see above). Replaces the dataspace-wide audience, which let a token be replayed at any participant. |
 | 2026-12-06 | Each participant has a separate **egress** (way out) and **gateway** (way in). Kept apart: they face different sides and hold different secrets. |
+| 2026-12-07 | Each participant has an **app backend** (Backend-for-Frontend), separate from the egress. No token in the browser. Own services through the gateway's internal path. |
 
 ## Open questions
 
