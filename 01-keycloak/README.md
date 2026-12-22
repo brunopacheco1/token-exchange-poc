@@ -6,7 +6,7 @@ Design and reasoning: [docs/keycloak.md](../docs/keycloak.md).
 - [C4 diagrams](docs/c4-diagrams.md) – container view and dynamic flows, editable in draw.io.
 - [Keycloak options compared](docs/grant-options.md) – why identity chaining, and what else exists.
 
-**Keycloak version: 26.8.2** (latest stable on 2026-12-06). Every feature used
+**Keycloak version: 26.8.4** (latest stable on 2026-12-22). Every feature used
 is supported (not preview), so no feature flag is needed.
 
 ## What runs
@@ -81,7 +81,7 @@ Every user logs in at the home app backend and calls with the session cookie.
 For the replay tests the test script also plays A's app backend and egress-a
 (it gets real tokens) and then an attacker.
 
-Result of a clean run on 2026-12-07 (all containers recreated): **53/53 checks pass**, and again on the same stack.
+Result of a clean run on 2026-12-22 with Keycloak 26.8.4 (new stack): **53/53 checks pass**, and again on the same stack.
 
 | ID | What | Runs for | Result |
 |----|------|----------|--------|
