@@ -137,7 +137,8 @@ too. Open question below.
 ## Open questions
 
 - Which claims must cross the boundary? Only identity, or also roles/attributes?
-- How fast must removal (T9) take effect? Seconds, or token lifetime?
+- How fast must removal (T9) take effect? *Answered for PoC 2 (2026-12-22):* seconds while the
+  Authority is up; at most 10 minutes if it cannot be reached.
 - In local mode, how is the local record created in real life: by B's admin
   (invite), or automatically on first visit (then it starts with no roles)?
 - Should a local block (T10) also apply to remote-mode endpoints?
