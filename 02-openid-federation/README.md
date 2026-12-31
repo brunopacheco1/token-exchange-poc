@@ -9,8 +9,8 @@ registry, and what does that change?
 
 **Versions:** Keycloak 26.8.4, LightHouse 0.24.1, OpenID Federation 1.0.
 
-> **Not finished: no TLS yet.** The spec requires `https` entity identifiers. This
-> version uses `http`, so it does not comply with the spec yet (step 5 of the plan).
+All traffic between participants uses TLS, with certificates from a test CA.
+Entity identifiers are `https`, as the spec requires.
 
 ## How B trusts A
 
@@ -35,10 +35,30 @@ Every member is checked again every 5 s:
 | The Authority or the member does not answer | The last valid chain counts, until it expires (10 min) |
 | Nothing valid is left | Calls between participants are refused (503). Own users are not affected |
 
+## What TLS adds
+
+The signed statements cover the *address* of a participant's token keys, not the keys.
+TLS makes sure that the server at that address is the right one. The two do different jobs:
+
+| Question | Answered by |
+|----------|-------------|
+| Is this server really `kc-a`? | Its TLS certificate |
+| Is `https://kc-a/realms/a` a member, and which one? | The Authority's signed statement |
+
+- A certificate alone gives no access: the resolver asks the Authority first.
+- The resolver refuses every address that is not `https`.
+- A wrong certificate means "cannot check", not "not a member". Someone on the network can
+  block a participant, but cannot take its place.
+
+TLS covers everything on the dataspace network, and every call to a Keycloak or a gateway.
+Hops inside one participant stay plain `http`: browser → `app-X`, `app-X` → `egress-X`,
+`gateway-X` → `service-X`.
+
 ## What is different from PoC 1
 
 | Container | What it is |
 |-----------|------------|
+| `certs` | Runs once: makes the test CA and one certificate per participant. |
 | `authority` | The Trust Anchor: [LightHouse](https://github.com/go-oidfed/lighthouse). Signs one statement per member. |
 | `authority-setup` | The operator's first steps, runs once: endpoints, lifetimes, members A and B. |
 | `fed-X` | Answers on Keycloak's address (`kc-X`). Serves X's signed Entity Configuration and passes everything else to Keycloak. Owns X's federation key. |
@@ -46,7 +66,8 @@ Every member is checked again every 5 s:
 
 `trust-sync-X`, `app-X`, `egress-X`, `gateway-X` and `service-X` do the same as in
 PoC 1. In the gateway and the egress only the lookup of participants changed
-(a few lines each); `app.py`, `dpop.py` and `service.py` are identical copies.
+(a few lines each), and the gateway serves `https`. `app.py`, `dpop.py` and `service.py` are
+identical copies.
 
 The code to read is [`app/federation.py`](app/federation.py): it builds and checks
 the trust chain. It is our own security code, so it is tested in three ways:
@@ -60,7 +81,7 @@ Needs Docker with Compose, or Podman with `podman compose`, and about 3 GB of fr
 ./run-tests.sh
 ```
 
-It runs the unit tests, starts the stack, runs T1–T25 and exits non-zero on failure.
+It runs the unit tests, starts the stack, runs T1–T26 and exits non-zero on failure.
 T21 stops the Authority and starts it again. The stack keeps running afterwards.
 
 Only the resolver's unit tests (no stack needed):
@@ -75,14 +96,26 @@ Stop and remove everything:
 docker compose --profile tests down -v
 ```
 
+If you ran the version without TLS before, remove it first: its members have `http` names.
+
+To call a gateway from your own machine, use the test CA:
+
+```bash
+docker compose cp gateway-b:/ca/ca.pem ca.pem
+```
+
+```bash
+curl --cacert ca.pem --connect-to gateway-b:443:127.0.0.1:8192 https://gateway-b/health
+```
+
 PoC 1 and PoC 2 use different networks and ports (here `127.0.0.1:8191`–`8193`),
 but running both at once needs twice the memory.
 
 ## Tests
 
-**64 of 64 checks pass** (2026-12-22): once on a new stack, then twice more on the same stack.
-32 unit tests of the resolver pass too. To see if those tests are strict enough, we broke the
-resolver on purpose in 26 ways: each time at least one test failed.
+**68 of 68 checks pass** with TLS (2026-12-31): once on a new stack, then twice more on the same
+stack. 36 unit tests of the resolver pass too. To see if those tests are strict enough, we broke
+the resolver on purpose in 31 ways: each time at least one test failed.
 
 Not tested: Podman, and pulling the Keycloak image from `quay.io` (blocked where this was
 built; the same version came from Docker Hub).
@@ -97,9 +130,10 @@ the reason for the 403. New here:
 | T23 | A member calls itself `b`, claims B's issuer, or signs tokens as B → never accepted as B | pass |
 | T24 | Member of another Authority → 401 | pass |
 | T25 | A member changes its federation key → 401 until the Authority has the new key, then 200, no step at the others | pass |
+| T26 | Certificate from another CA or for another name → refused by the gateways and by Keycloak. Member with an `http` address → refused, never contacted. Nothing answers on plain `http` | pass |
 | P1 | Our resolver and LightHouse's agree on issuer, keys address and short name | pass |
 
-For T22–T25 the tests play a fourth, dishonest member "d". One test first shows that
+For T22–T26 the tests play a fourth, dishonest member "d". One test first shows that
 an honest "d" is accepted, so the refusals are caused by the lie and nothing else.
 T21 shortens the statements to 60 s so that it can also wait for their end.
 
@@ -133,8 +167,13 @@ registry client and secret per participant).
 - **A 403 can be right for the wrong reason.** On a second run B's users were refused at A for a
   short time. Java remembers addresses for 30 s; `fed-b` had just moved, so A's Keycloak asked
   the old address for B's keys. T5 failed, but T4 (which expects a 403) passed. The Keycloaks now
-  remember addresses for 1 s, and T4 and T10 check the reason. It also shows why TLS matters:
-  without it, whoever gets an old address can answer with their own keys.
+  remember addresses for 1 s, and T4 and T10 check the reason. Without TLS, whoever gets an
+  old address could have answered with their own keys.
+- **Keycloak's `start-dev` always answers on plain `http` too**, even with
+  `KC_HTTP_ENABLED=false`. So the Keycloaks run in production mode (`start`). T26 checks it.
+- **Our health check for Keycloak was wrong**, here and in PoC 1. It looked for the word `UP`,
+  which is also in the answer of a Keycloak that is still starting. Production mode made
+  it visible. It now looks at the status code (PoC 1 not changed).
 
 ## Test-only shortcuts (do not copy to production)
 
@@ -144,7 +183,9 @@ that still apply, plus:
 - Keys are "exchanged by hand" through shared volumes. Every `fed-X` can write to `fed-public`.
 - LightHouse's admin API is open until its first user exists. `authority-setup` creates
   that user a moment after start. It is on its own port, but on the dataspace network.
-- The signature on `jwks_uri` covers the address, not the keys behind it. Without TLS,
-  someone on the network could swap those keys.
+- The test CA is made at the first start, and its key is kept in a volume. Certificates live
+  90 days. A new one is made only at a start, on the last day. Running services do not reload it.
+- One certificate per participant, shared by `fed-X`, `idp-X` and `gateway-X`.
+- Users reach `app-X` over plain `http`, so the session cookie is not marked `Secure`.
 - Federation keys are files in a volume (no HSM). If the Authority changes its key,
   running participants follow, but a restarted one needs the new key by hand.
