@@ -8,7 +8,7 @@ Read in this order:
    In the PoC folder:
    [C4 diagrams](../01-keycloak/docs/c4-diagrams.md) (container + dynamic, editable in draw.io) and
    [Keycloak options compared](../01-keycloak/docs/grant-options.md) (token exchange V1/V2, JWT grant, identity chaining, ID-JAG).
-4. [openid-federation.md](openid-federation.md) – plan for the second PoC (not built yet).
+4. [openid-federation.md](openid-federation.md) – design of the second PoC, OpenID Federation.
 5. [ROADMAP.md](ROADMAP.md) – other technologies, and the comparison table.
 
 Facts about products and standards were checked on **2026-12-05**, and for the

@@ -1,6 +1,7 @@
-# PoC 2 – OpenID Federation (plan)
+# PoC 2 – OpenID Federation
 
-Folder: `02-openid-federation/` – **not built yet**. This is the plan.
+Folder: [`02-openid-federation/`](../02-openid-federation/README.md) – steps 0–4 are built, 64/64
+checks pass (T1–T25). **TLS (step 5) is not done yet.**
 Implements [the common scenario](scenario.md). Compare with [PoC 1](keycloak.md).
 
 ## The question
@@ -22,6 +23,8 @@ and checked without asking the Authority again.
 
 **Hypothesis:** calls keep working while the Authority is down, until the
 statements expire, and a removal still takes effect within about 5–10 s while it is up.
+
+**Result: confirmed** (T21 and T9, 2026-12-22). See the [comparison table](ROADMAP.md#how-we-compare-them).
 
 ## What changes, what stays
 
@@ -73,9 +76,11 @@ its admin API, and checked a full chain in Python using only PyJWT. After
 setting A to `blocked`, the Authority stopped serving its statement at once
 (404) and dropped A from the member list. It also accepted `http` identifiers.
 
-## Decisions proposed
+## Decisions
 
-| # | Proposal | Why | Price |
+P2 and P3 were confirmed on 2026-12-22. P1, P4 and P5 follow the plan.
+
+| # | Decision | Why | Price |
 |---|----------|-----|-------|
 | P1 | Write our own small resolver, for **one level only** (member → Authority). Refuse anything it does not know: `metadata_policy`, `constraints`, `crit`. | We found no maintained general Python library on PyPI (`fedservice` dates from 2020; `spid-cie-oidc` targets the Italian SPID/CIE federation). | It is security code we wrote. We compare its answers with LightHouse's resolve endpoint in the tests. |
 | P2 | Start with **HTTP**, as in PoC 1. Add TLS with a test CA as a last, separate step. | Finds trust problems before certificate problems. | Not compliant with the spec until that step is done. |
@@ -90,14 +95,14 @@ Each step ends with a check. If it fails, we stop and rethink before going on.
 | Step | Work | Done when |
 |------|------|-----------|
 | 0. Spike | LightHouse + one chain | **Done**, see above |
-| 1. Resolver | `federation.py` and its unit tests | Valid chain accepted. Refused: wrong signature, expired, wrong anchor, wrong name, unknown policy |
-| 2. First pair | Compose with the Authority, A and B; `fed-X` in front of each Keycloak | T1–T8 pass for A ↔ B, both trust modes |
-| 3. Membership | C joins, A is removed | T9, T10 and T12 pass, and **only the Authority** acts when C joins |
-| 4. Attacks and outage | T11, T13–T20 and the new tests below | All pass on a fresh stack, twice |
-| 5. TLS | Test CA, `https` identifiers | All tests pass again |
+| 1. Resolver | `federation.py` and its unit tests | **Done.** Valid chain accepted. Refused: wrong signature, expired, wrong anchor, wrong name, unknown policy |
+| 2. First pair | Compose with the Authority, A and B; `fed-X` in front of each Keycloak | **Done.** T1–T8 pass for A ↔ B, both trust modes |
+| 3. Membership | C joins, A is removed | **Done.** T9, T10 and T12 pass, and **only the Authority** acts when C joins |
+| 4. Attacks and outage | T11, T13–T20 and the new tests below | **Done.** All pass on a fresh stack, and twice more on the same stack |
+| 5. TLS | Test CA, `https` identifiers | **Next.** All tests pass again |
 | 6. Compare | README, C4 diagram, the PoC 2 column in the [roadmap table](ROADMAP.md#how-we-compare-them) | Every row filled with a measured or sourced value |
 
-New tests. T21 should also be run on PoC 1, where we expect it to fail:
+New tests. PoC 1 would fail T21: there, calls stopped about 5 s after the Authority did (measured).
 
 | ID | What | Expected |
 |----|------|----------|
@@ -118,8 +123,6 @@ New tests. T21 should also be run on PoC 1, where we expect it to fail:
 
 ## Open questions
 
-- Is a 10-minute worst case for removal acceptable (P3)? This is a policy choice for the
-  Authority, and it answers the open question on T9 in [scenario.md](scenario.md).
 - `jwks_uri` is signed as an address, but the keys behind it are not. The spec's
   `signed_jwks_uri` fixes that for the gateway. Can Keycloak's identity provider
   use it for local mode? *(to verify)*
