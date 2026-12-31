@@ -15,7 +15,7 @@ Entity Configurations only, never user tokens (those are signed by Keycloak's ke
 import json
 import os
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlsplit
 
 import jwt
@@ -23,6 +23,7 @@ import requests
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from dpop import thumbprint
+from tls import HTTPSServer
 
 STATEMENT_TYPE = "entity-statement+jwt"
 HOP_BY_HOP = {"connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade", "content-length",
@@ -111,4 +112,4 @@ if __name__ == "__main__":
     with open(f"/public/{SELF}.json", "w") as f:
         json.dump({"keys": [KEY.public_jwk]}, f)
     print(f"[fed-{SELF}] entity {ENTITY_ID}, federation key {KEY.public_jwk['kid']}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+    HTTPSServer(Handler).serve_forever()

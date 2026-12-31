@@ -15,14 +15,21 @@
 #   anchor       the Authority's name and PUBLIC key, for every participant (read only)
 # Each participant's PRIVATE federation key is in its own volume (fed-key-X), seen by fed-X only.
 #
+# TLS: everything on the dataspace network, and every call to a Keycloak or gateway. Hops inside
+# one participant (browser -> app-X, app-X -> egress-X, gateway-X -> service-X) are plain http.
+#   ca, tls-X    the test CA's certificate, and each participant's own key and certificate
+#   ca-key       the test CA's private key, seen by the certs container only
+#
 # Networks as in PoC 1, other addresses (10.202.x) and ports (819N).
 
 x-keycloak: &keycloak
   image: quay.io/keycloak/keycloak:${KEYCLOAK_VERSION:-26.8.4}
-  command: ["start-dev", "--import-realm"]
+  # Not start-dev: that always answers on plain http too, whatever KC_HTTP_ENABLED says.
+  command: ["start", "--import-realm"]
   healthcheck:
     # The Keycloak image has no curl: use bash /dev/tcp on the management port.
-    test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+    # Look at the status code: the text also says "UP" for parts of a Keycloak that is not ready.
+    test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '^HTTP/1.1 200' <&3"]
     interval: 5s
     timeout: 5s
     retries: 90
@@ -32,7 +39,14 @@ x-keycloak-env: &keycloak-env
   KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_ADMIN_USER}
   KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD}
   KC_HEALTH_ENABLED: "true"
-  KC_HTTP_PORT: "8080"
+  KC_DB: dev-file  # test only: a local file, gone with the container
+  KC_CACHE: local
+  # Only https, with this participant's certificate. fed-X connects to it like anyone else.
+  KC_HTTP_ENABLED: "false"
+  KC_HTTPS_CERTIFICATE_FILE: /tls/tls.crt
+  KC_HTTPS_CERTIFICATE_KEY_FILE: /tls/tls.key
+  KC_TRUSTSTORE_PATHS: /ca/ca.pem  # to fetch other participants' keys
+  KC_HTTP_MANAGEMENT_SCHEME: http  # health check only
   # Keep memory low: three Keycloaks on one laptop.
   JAVA_OPTS_KC_HEAP: "-Xms128m -Xmx384m"
   # Java remembers addresses for 30 s. If another participant's fed-X moves, Keycloak would
@@ -55,9 +69,10 @@ x-federation-env: &federation-env
 
 x-anchor: &anchor
   - anchor:/anchor:ro
+  - ca:/ca:ro
 
 x-fed-healthcheck: &fed-healthcheck
-  test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+  test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 443), 2)"]
   interval: 2s
   timeout: 3s
   retries: 30
@@ -65,7 +80,25 @@ x-fed-healthcheck: &fed-healthcheck
 x-depends-on-authority: &depends-on-authority
   authority-setup: { condition: service_completed_successfully }
 
+x-depends-on-certs: &depends-on-certs
+  certs: { condition: service_completed_successfully }
+
 services:
+  # ---------------------------------------------------------------- Certificates (runs once)
+  certs:
+    <<: *app
+    command: ["python", "certs.py"]
+    network_mode: none
+    volumes:
+      - ca:/ca
+      - ca-key:/ca-key
+      - tls-authority:/tls/authority
+      - tls-a:/tls/a
+      - tls-b:/tls/b
+      - tls-c:/tls/c
+      - tls-d:/tls/d
+      - tls-other-name:/tls/other-name
+
   # ---------------------------------------------------------------- Authority
   authority:
     image: docker.io/oidfed/lighthouse:${LIGHTHOUSE_VERSION:-0.24.1}
@@ -73,6 +106,11 @@ services:
     volumes:
       - ./authority/config.yaml:/config.yaml:ro,Z
       - authority-data:/data
+      - tls-authority:/tls:ro
+      - ca:/ca:ro
+    environment:
+      SSL_CERT_FILE: /ca/ca.pem  # its resolver (used by the tests) fetches from members
+    depends_on: *depends-on-certs
 
   authority-setup:
     <<: *app
@@ -84,6 +122,7 @@ services:
     volumes:
       - fed-public:/public:ro
       - anchor:/anchor
+      - ca:/ca:ro
     depends_on:
       authority: { condition: service_started }
       fed-a: { condition: service_healthy }
@@ -95,7 +134,7 @@ services:
     networks: [dataspace]
     environment:
       <<: *keycloak-env
-      KC_HOSTNAME: http://kc-a:8080  # its public address: fed-a answers there
+      KC_HOSTNAME: https://kc-a  # its public address: fed-a answers there
       ALICE_PASSWORD: ${ALICE_PASSWORD}
       ANNA_PASSWORD: ${ANNA_PASSWORD}
       APP_A_SECRET: ${APP_A_SECRET}
@@ -104,20 +143,25 @@ services:
       TRUST_SYNC_A_SECRET: ${TRUST_SYNC_A_SECRET}
     volumes:
       - ./realms/a.json:/opt/keycloak/data/import/a.json:ro,Z
+      - tls-a:/tls:ro
+      - ca:/ca:ro
+    depends_on: *depends-on-certs
 
   fed-a:
     <<: *app
     command: ["python", "entity.py"]
     environment:
       SELF_PARTICIPANT: a
-      SELF_ISSUER: http://kc-a:8080/realms/a
-      SELF_GATEWAY_URL: http://gateway-a:8080
-      IDP_URL: http://idp-a:8080
-      AUTHORITY_ID: http://authority:7672
+      SELF_ISSUER: https://kc-a/realms/a
+      SELF_GATEWAY_URL: https://gateway-a
+      IDP_URL: https://idp-a:8443
+      AUTHORITY_ID: https://authority
       STATEMENT_LIFETIME: *lifetime
     volumes:
       - fed-key-a:/keys
       - fed-public:/public
+      - tls-a:/tls:ro
+      - ca:/ca:ro
     networks:
       dataspace: { aliases: [kc-a] }
       a-apps: { aliases: [kc-a] }
@@ -131,7 +175,7 @@ services:
     environment:
       <<: *federation-env
       SELF_PARTICIPANT: a
-      LOCAL_KC_URL: http://kc-a:8080
+      LOCAL_KC_URL: https://kc-a
       LOCAL_REALM: a
       GATEWAY_CLIENT_ID: gateway-a
       EGRESS_CLIENT_ID: egress-a
@@ -148,11 +192,12 @@ services:
     command: ["python", "app.py"]
     environment:
       SELF_PARTICIPANT: a
-      SELF_ISSUER: http://kc-a:8080/realms/a
+      SELF_ISSUER: https://kc-a/realms/a
       APP_CLIENT_ID: app-a
       APP_SECRET: ${APP_A_SECRET}
       EGRESS_URL: http://egress-a:8080
-      GATEWAY_URL: http://gateway-a:8080
+      GATEWAY_URL: https://gateway-a
+    volumes: ["ca:/ca:ro"]
     networks: [a-users, a-apps]
     depends_on:
       fed-a: { condition: service_healthy }
@@ -165,7 +210,7 @@ services:
     environment:
       <<: *federation-env
       SELF_PARTICIPANT: a
-      SELF_ISSUER: http://kc-a:8080/realms/a
+      SELF_ISSUER: https://kc-a/realms/a
       EGRESS_CLIENT_ID: egress-a
       EGRESS_SECRET: ${EGRESS_A_SECRET}
       ALLOWED_NET: 10.202.11.0/24
@@ -181,15 +226,18 @@ services:
     environment:
       <<: *federation-env
       SELF_PARTICIPANT: a
-      SELF_ISSUER: http://kc-a:8080/realms/a
-      SELF_URL: http://gateway-a:8080
+      SELF_ISSUER: https://kc-a/realms/a
+      SELF_URL: https://gateway-a
       GATEWAY_CLIENT_ID: gateway-a
       GATEWAY_SECRET: ${GATEWAY_A_SECRET}
       UPSTREAM: http://service-a:8000
       INTERNAL_NET: 10.202.11.0/24
-    volumes: *anchor
+    volumes:
+      - anchor:/anchor:ro
+      - ca:/ca:ro
+      - tls-a:/tls:ro
     networks: [dataspace, a-internal, a-apps]
-    ports: ["127.0.0.1:8191:8080"]
+    ports: ["127.0.0.1:8191:443"]
     depends_on:
       <<: *depends-on-authority
       fed-a: { condition: service_healthy }
@@ -208,7 +256,7 @@ services:
     networks: [dataspace]
     environment:
       <<: *keycloak-env
-      KC_HOSTNAME: http://kc-b:8080  # its public address: fed-b answers there
+      KC_HOSTNAME: https://kc-b  # its public address: fed-b answers there
       BOB_PASSWORD: ${BOB_PASSWORD}
       BEN_PASSWORD: ${BEN_PASSWORD}
       APP_B_SECRET: ${APP_B_SECRET}
@@ -217,20 +265,25 @@ services:
       TRUST_SYNC_B_SECRET: ${TRUST_SYNC_B_SECRET}
     volumes:
       - ./realms/b.json:/opt/keycloak/data/import/b.json:ro,Z
+      - tls-b:/tls:ro
+      - ca:/ca:ro
+    depends_on: *depends-on-certs
 
   fed-b:
     <<: *app
     command: ["python", "entity.py"]
     environment:
       SELF_PARTICIPANT: b
-      SELF_ISSUER: http://kc-b:8080/realms/b
-      SELF_GATEWAY_URL: http://gateway-b:8080
-      IDP_URL: http://idp-b:8080
-      AUTHORITY_ID: http://authority:7672
+      SELF_ISSUER: https://kc-b/realms/b
+      SELF_GATEWAY_URL: https://gateway-b
+      IDP_URL: https://idp-b:8443
+      AUTHORITY_ID: https://authority
       STATEMENT_LIFETIME: *lifetime
     volumes:
       - fed-key-b:/keys
       - fed-public:/public
+      - tls-b:/tls:ro
+      - ca:/ca:ro
     networks:
       dataspace: { aliases: [kc-b] }
       b-apps: { aliases: [kc-b] }
@@ -244,7 +297,7 @@ services:
     environment:
       <<: *federation-env
       SELF_PARTICIPANT: b
-      LOCAL_KC_URL: http://kc-b:8080
+      LOCAL_KC_URL: https://kc-b
       LOCAL_REALM: b
       GATEWAY_CLIENT_ID: gateway-b
       EGRESS_CLIENT_ID: egress-b
@@ -261,11 +314,12 @@ services:
     command: ["python", "app.py"]
     environment:
       SELF_PARTICIPANT: b
-      SELF_ISSUER: http://kc-b:8080/realms/b
+      SELF_ISSUER: https://kc-b/realms/b
       APP_CLIENT_ID: app-b
       APP_SECRET: ${APP_B_SECRET}
       EGRESS_URL: http://egress-b:8080
-      GATEWAY_URL: http://gateway-b:8080
+      GATEWAY_URL: https://gateway-b
+    volumes: ["ca:/ca:ro"]
     networks: [b-users, b-apps]
     depends_on:
       fed-b: { condition: service_healthy }
@@ -278,7 +332,7 @@ services:
     environment:
       <<: *federation-env
       SELF_PARTICIPANT: b
-      SELF_ISSUER: http://kc-b:8080/realms/b
+      SELF_ISSUER: https://kc-b/realms/b
       EGRESS_CLIENT_ID: egress-b
       EGRESS_SECRET: ${EGRESS_B_SECRET}
       ALLOWED_NET: 10.202.12.0/24
@@ -294,15 +348,18 @@ services:
     environment:
       <<: *federation-env
       SELF_PARTICIPANT: b
-      SELF_ISSUER: http://kc-b:8080/realms/b
-      SELF_URL: http://gateway-b:8080
+      SELF_ISSUER: https://kc-b/realms/b
+      SELF_URL: https://gateway-b
       GATEWAY_CLIENT_ID: gateway-b
       GATEWAY_SECRET: ${GATEWAY_B_SECRET}
       UPSTREAM: http://service-b:8000
       INTERNAL_NET: 10.202.12.0/24
-    volumes: *anchor
+    volumes:
+      - anchor:/anchor:ro
+      - ca:/ca:ro
+      - tls-b:/tls:ro
     networks: [dataspace, b-internal, b-apps]
-    ports: ["127.0.0.1:8192:8080"]
+    ports: ["127.0.0.1:8192:443"]
     depends_on:
       <<: *depends-on-authority
       fed-b: { condition: service_healthy }
@@ -321,7 +378,7 @@ services:
     networks: [dataspace]
     environment:
       <<: *keycloak-env
-      KC_HOSTNAME: http://kc-c:8080  # its public address: fed-c answers there
+      KC_HOSTNAME: https://kc-c  # its public address: fed-c answers there
       CHLOE_PASSWORD: ${CHLOE_PASSWORD}
       CARL_PASSWORD: ${CARL_PASSWORD}
       APP_C_SECRET: ${APP_C_SECRET}
@@ -330,20 +387,25 @@ services:
       TRUST_SYNC_C_SECRET: ${TRUST_SYNC_C_SECRET}
     volumes:
       - ./realms/c.json:/opt/keycloak/data/import/c.json:ro,Z
+      - tls-c:/tls:ro
+      - ca:/ca:ro
+    depends_on: *depends-on-certs
 
   fed-c:
     <<: *app
     command: ["python", "entity.py"]
     environment:
       SELF_PARTICIPANT: c
-      SELF_ISSUER: http://kc-c:8080/realms/c
-      SELF_GATEWAY_URL: http://gateway-c:8080
-      IDP_URL: http://idp-c:8080
-      AUTHORITY_ID: http://authority:7672
+      SELF_ISSUER: https://kc-c/realms/c
+      SELF_GATEWAY_URL: https://gateway-c
+      IDP_URL: https://idp-c:8443
+      AUTHORITY_ID: https://authority
       STATEMENT_LIFETIME: *lifetime
     volumes:
       - fed-key-c:/keys
       - fed-public:/public
+      - tls-c:/tls:ro
+      - ca:/ca:ro
     networks:
       dataspace: { aliases: [kc-c] }
       c-apps: { aliases: [kc-c] }
@@ -357,7 +419,7 @@ services:
     environment:
       <<: *federation-env
       SELF_PARTICIPANT: c
-      LOCAL_KC_URL: http://kc-c:8080
+      LOCAL_KC_URL: https://kc-c
       LOCAL_REALM: c
       GATEWAY_CLIENT_ID: gateway-c
       EGRESS_CLIENT_ID: egress-c
@@ -374,11 +436,12 @@ services:
     command: ["python", "app.py"]
     environment:
       SELF_PARTICIPANT: c
-      SELF_ISSUER: http://kc-c:8080/realms/c
+      SELF_ISSUER: https://kc-c/realms/c
       APP_CLIENT_ID: app-c
       APP_SECRET: ${APP_C_SECRET}
       EGRESS_URL: http://egress-c:8080
-      GATEWAY_URL: http://gateway-c:8080
+      GATEWAY_URL: https://gateway-c
+    volumes: ["ca:/ca:ro"]
     networks: [c-users, c-apps]
     depends_on:
       fed-c: { condition: service_healthy }
@@ -391,7 +454,7 @@ services:
     environment:
       <<: *federation-env
       SELF_PARTICIPANT: c
-      SELF_ISSUER: http://kc-c:8080/realms/c
+      SELF_ISSUER: https://kc-c/realms/c
       EGRESS_CLIENT_ID: egress-c
       EGRESS_SECRET: ${EGRESS_C_SECRET}
       ALLOWED_NET: 10.202.13.0/24
@@ -407,15 +470,18 @@ services:
     environment:
       <<: *federation-env
       SELF_PARTICIPANT: c
-      SELF_ISSUER: http://kc-c:8080/realms/c
-      SELF_URL: http://gateway-c:8080
+      SELF_ISSUER: https://kc-c/realms/c
+      SELF_URL: https://gateway-c
       GATEWAY_CLIENT_ID: gateway-c
       GATEWAY_SECRET: ${GATEWAY_C_SECRET}
       UPSTREAM: http://service-c:8000
       INTERNAL_NET: 10.202.13.0/24
-    volumes: *anchor
+    volumes:
+      - anchor:/anchor:ro
+      - ca:/ca:ro
+      - tls-c:/tls:ro
     networks: [dataspace, c-internal, c-apps]
-    ports: ["127.0.0.1:8193:8080"]
+    ports: ["127.0.0.1:8193:443"]
     depends_on:
       <<: *depends-on-authority
       fed-c: { condition: service_healthy }
@@ -453,7 +519,14 @@ services:
     volumes:
       - fed-public:/public:ro
       - anchor:/anchor:ro
-    networks: [dataspace, a-users, b-users, c-users]
+      - ca:/ca:ro
+      - tls-d:/tls/d:ro
+      - tls-other-name:/tls/other-name:ro
+    networks:
+      dataspace: { aliases: [member-d] }  # needs "run --use-aliases"
+      a-users: {}
+      b-users: {}
+      c-users: {}
     profiles: [tests]
     depends_on:
       app-a: { condition: service_started }
@@ -510,3 +583,11 @@ volumes:
   fed-key-a:
   fed-key-b:
   fed-key-c:
+  ca:
+  ca-key:
+  tls-authority:
+  tls-a:
+  tls-b:
+  tls-c:
+  tls-d:
+  tls-other-name:

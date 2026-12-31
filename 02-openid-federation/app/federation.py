@@ -21,6 +21,9 @@ as the statements live. When nothing valid is left: Unavailable (callers must re
 
 Order matters: an issuer named in a token is chosen by the caller. The Authority is
 asked first, so we never contact an address that the Authority does not vouch for.
+
+Only https. A wrong certificate counts as "cannot answer", not as "not a member": someone
+on the network can block us, but cannot make us trust anything or forget a member early.
 """
 
 import json
@@ -82,6 +85,13 @@ def verify(token: str, keys: list[dict], issuer: str, subject: str) -> dict:
     return claims
 
 
+def require_https(url: str) -> str:
+    """Spec 1.2: entity identifiers use https. We ask the same of every other address."""
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise InvalidChain(f"not an https address: {url!r}")
+    return url
+
+
 def participant_from_chain(entity_id: str, config: dict, statement: dict, anchor: dict) -> dict:
     """Apply the Authority's metadata over the member's own, and read what we need."""
     if anchor["iss"] not in (config.get("authority_hints") or []):
@@ -101,14 +111,14 @@ def participant_from_chain(entity_id: str, config: dict, statement: dict, anchor
         raise InvalidChain(f"{entity_id}: jwks_uri or gateway_url missing")
     return {
         "id": short_name, "enabled": True, "issuer": entity_id,
-        "jwks_uri": provider["jwks_uri"], "gateway_url": member["gateway_url"],
+        "jwks_uri": require_https(provider["jwks_uri"]), "gateway_url": require_https(member["gateway_url"]),
         "expires": min(config["exp"], statement["exp"], anchor["exp"]),  # spec 10.4
     }
 
 
 class Federation:
     def __init__(self, anchor_id: str, anchor_keys: list[dict], refresh: float = 5, get=http_get):
-        self.anchor_id = anchor_id
+        self.anchor_id = require_https(anchor_id)
         self.refresh = refresh
         self._pinned = anchor_keys
         self._get = get
@@ -190,7 +200,7 @@ class Federation:
         url = ((self._anchor["metadata"] or {}).get("federation_entity") or {}).get(name)
         if not url:
             raise InvalidChain(f"the Authority publishes no {name}")
-        return url
+        return require_https(url)
 
     def _refresh_list(self) -> None:
         if time.monotonic() - self._list_checked <= self.refresh:
@@ -239,6 +249,7 @@ class Federation:
         self._checked[entity_id] = now
 
     def _fetch_chain(self, entity_id: str) -> dict:
+        require_https(entity_id)
         anchor = self._anchor_config()
         if anchor is None:
             raise requests.RequestException("the Authority does not answer")

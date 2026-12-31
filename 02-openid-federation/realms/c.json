@@ -1,6 +1,7 @@
 {
   "realm": "c",
   "enabled": true,
+  "sslRequired": "all",
   "accessTokenLifespan": 240,
   "attributes": {
     "allowedProtocolMapperTypesForClientAdministrators": "oidc-audience-mapper"

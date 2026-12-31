@@ -1,7 +1,7 @@
 """Automated tests T1-T20 from docs/scenario.md, for every pair of participants,
-plus T21-T25 for OpenID Federation (docs/openid-federation.md).
+plus T21-T26 for OpenID Federation (docs/openid-federation.md).
 
-    python tests.py                 T1-T20, T22-T25, and a comparison with LightHouse's own resolver
+    python tests.py                 T1-T20, T22-T26, and a comparison with LightHouse's own resolver
     python tests.py outage-before   \
     python tests.py outage-during    } T21. run-tests.sh stops the Authority after the first one
     python tests.py outage-after    /  and starts it again before the last one
@@ -24,7 +24,8 @@ For the replay tests (T11, T13-T18, T20) the tests also play A's app backend and
 egress-a: they get real user tokens and DPoP-bound tokens, then try to misuse them
 the way an attacker would.
 
-For T22-T25 they also play a fourth, dishonest member "d": its entity, its keys and its tokens.
+For T22-T26 they also play a fourth, dishonest member "d" (https://member-d): its entity, its
+keys, its certificates and its tokens.
 
 Changes made during the tests are reverted at the end, so the tests can run again.
 """
@@ -32,8 +33,8 @@ Changes made during the tests are reverted at the end, so the tests can run agai
 import base64
 import json
 import os
-import socket
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -44,16 +45,18 @@ import requests
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 import authority
+import certs
 import dpop
 from entity import FederationKey, entity_configuration
 from federation import Federation
+from tls import HTTPSServer
 
 PARTICIPANTS = ["a", "b", "c"]
 LINKED = {"a": "alice", "b": "bob", "c": "chloe"}
 UNLINKED = {"a": "anna", "b": "ben", "c": "carl"}
-KC = {p: f"http://kc-{p}:8080" for p in PARTICIPANTS}
+KC = {p: f"https://kc-{p}" for p in PARTICIPANTS}
 ISSUER = {p: f"{KC[p]}/realms/{p}" for p in PARTICIPANTS}
-GW = {p: f"http://gateway-{p}:8080" for p in PARTICIPANTS}
+GW = {p: f"https://gateway-{p}" for p in PARTICIPANTS}
 APP = {p: f"http://app-{p}:8080" for p in PARTICIPANTS}
 EGRESS_A = "http://egress-a:8080"  # from the tests: its dataspace address (T19)
 ADMIN_USER = os.environ["KC_ADMIN_USER"]
@@ -257,17 +260,15 @@ def check_pair(home: str, target: str, tokens: dict) -> None:
           json.dumps(body))
 
 
-# --- a dishonest member (T22-T25) -----------------------------------------------------------
+# --- a dishonest member (T22-T26) -----------------------------------------------------------
 
 class MemberD:
     """Participant d, played by the tests: serves its Entity Configuration and token keys,
     and signs tokens for its user dora. Each test makes it lie in one way."""
 
     def __init__(self):
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:  # our address on the dataspace
-            probe.connect((socket.gethostbyname("gateway-b"), 8080))
-            address = probe.getsockname()[0]
-        self.id = f"http://{address}:9000/realms/d"
+        self.id = "https://member-d/realms/d"
+        self.plain_http_calls = 0
         self.token_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.dpop_key = dpop.Key()
         self.fed_key = FederationKey()
@@ -276,6 +277,7 @@ class MemberD:
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
+                d.plain_http_calls += self.server is not d.server
                 if self.path == "/realms/d/.well-known/openid-federation":
                     body = d.configuration().encode()
                 elif self.path == "/realms/d/certs":
@@ -291,7 +293,9 @@ class MemberD:
             def log_message(self, *args):
                 pass
 
-        threading.Thread(target=ThreadingHTTPServer(("0.0.0.0", 9000), Handler).serve_forever, daemon=True).start()
+        self.server = HTTPSServer(Handler, folder="/tls/d")
+        for server in (self.server, ThreadingHTTPServer(("0.0.0.0", 80), Handler)):  # nobody should use the second
+            threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def be_honest(self) -> None:
         self.lie = lambda claims: None      # changes the claims before signing
@@ -299,16 +303,47 @@ class MemberD:
         self.signer = None                  # signs with another key
 
     def configuration(self) -> str:
-        c = entity_configuration(self.id, authority.AUTHORITY_ID, f"{self.id}/certs", "http://gateway-d:8080", self.fed_key, 600)
+        c = entity_configuration(self.id, authority.AUTHORITY_ID, f"{self.id}/certs", "https://gateway-d", self.fed_key, 600)
         self.lie(c)
         return self.after((self.signer or self.fed_key).sign(c))
 
-    def call(self, target: str, issuer: str | None = None) -> requests.Response:
+    def token(self, target: str, issuer: str | None = None) -> str:
         now = int(time.time())
-        token = jwt.encode({"iss": issuer or self.id, "sub": "dora-1", "preferred_username": "dora", "aud": ISSUER[target],
-                            "iat": now, "exp": now + 120, "jti": str(uuid.uuid4()), "cnf": {"jkt": self.dpop_key.jkt}},
-                           self.token_key, algorithm="RS256", headers={"kid": "d"})
-        return signed_call(target, "/catalog", token, self.dpop_key)
+        return jwt.encode({"iss": issuer or self.id, "sub": "dora-1", "preferred_username": "dora", "aud": ISSUER[target],
+                           "iat": now, "exp": now + 120, "jti": str(uuid.uuid4()), "cnf": {"jkt": self.dpop_key.jkt}},
+                          self.token_key, algorithm="RS256", headers={"kid": "d"})
+
+    def call(self, target: str, issuer: str | None = None) -> requests.Response:
+        return signed_call(target, "/catalog", self.token(target, issuer), self.dpop_key)
+
+
+def plain_http_test() -> None:
+    """T26: nothing on the dataspace network answers without TLS (a Keycloak in dev mode would)."""
+    hosts = {"authority": (80, 443, 7672, 7673)}
+    for p in PARTICIPANTS:
+        hosts |= {f"kc-{p}": (80, 443, 8080), f"idp-{p}": (80, 8080, 8443), f"gateway-{p}": (80, 443, 8080)}
+    answered = []
+    for host, ports in hosts.items():
+        for port in ports:
+            try:
+                r = requests.get(f"http://{host}:{port}/", timeout=3, allow_redirects=False)
+                answered.append(f"{host}:{port} {r.status_code}")
+            except requests.ConnectionError:
+                pass
+    check("T26", "Authority, Keycloaks and gateways do not answer on plain http", not answered, str(answered))
+
+
+def keycloak_accepts_keys_of(d: MemberD) -> str:
+    """Local mode: b's Keycloak itself fetches d's token keys. What does it say about d's token?
+    dora has no local record at b, so "User not found" means: the keys were fetched and accepted."""
+    base = f"{KC['b']}/admin/realms/b"
+    admin("b").post(f"{base}/clear-keys-cache", timeout=60).raise_for_status()
+    gateway = admin("b").get(f"{base}/clients", params={"clientId": "gateway-b"}, timeout=60).json()[0]["id"]
+    secret = admin("b").get(f"{base}/clients/{gateway}/client-secret", timeout=60).json()["value"]
+    r = requests.post(f"{ISSUER['b']}/protocol/openid-connect/token", timeout=60, data={
+        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": d.token("b"),
+        "client_id": "gateway-b", "client_secret": secret})
+    return r.json().get("error_description", r.text)
 
 
 def dishonest_member_tests() -> None:
@@ -320,9 +355,34 @@ def dishonest_member_tests() -> None:
 
     try:
         # T24: d belongs to another Authority. Ours knows nothing about it.
-        d.lie = lambda c: c.update(authority_hints=["http://other-authority:7672"])
+        d.lie = lambda c: c.update(authority_hints=["https://other-authority"])
         got = codes()
         check("T24", "member of another Authority -> 401 at b and c", got == [401, 401], str(got))
+
+        # T26: d is a member from here on, but its server has a wrong certificate, or none.
+        # 503 and not 401: "cannot check". The Authority does vouch for d.
+        authority.register("d", d.id, [d.fed_key.public_jwk])
+        rogue = tempfile.mkdtemp()
+        certs.issue(rogue, ["member-d"], *certs.new_ca("rogue CA"))
+        got = {}
+        for name, folder in {"unknown CA": rogue, "name of another server": "/tls/other-name"}.items():
+            d.server.use_certificate(folder)
+            time.sleep(wait)
+            got[name] = [(r.status_code, r.text) for r in (d.call("b"), d.call("c"))]
+        d.server.use_certificate("/tls/d")
+        check("T26", "new member with a wrong certificate -> 503 at b and c",
+              all(code == 503 and "certificate verify failed" in text for v in got.values() for code, text in v),
+              json.dumps(got))
+        authority.remove(d.id)
+        good_id, d.id = d.id, "http://member-d/realms/d"
+        try:
+            authority.register("d", d.id, [d.fed_key.public_jwk])
+            got = codes()
+        finally:
+            authority.remove(d.id)
+            d.id = good_id
+        check("T26", "member registered with an http address -> 401, and never contacted",
+              got == [401, 401] and d.plain_http_calls == 0, f"{got}, {d.plain_http_calls} calls")
 
         # d becomes a real member. Everything below differs from this in exactly one point.
         d.be_honest()
@@ -339,7 +399,7 @@ def dishonest_member_tests() -> None:
         def swap_payload(signed: str) -> str:
             head, _, sig = signed.split(".")
             c = claims(signed)
-            c["metadata"]["openid_provider"]["jwks_uri"] = "http://attacker:9000/certs"
+            c["metadata"]["openid_provider"]["jwks_uri"] = "https://attacker/certs"
             return ".".join([head, base64.urlsafe_b64encode(json.dumps(c).encode()).decode().rstrip("="), sig])
 
         old = int(time.time()) - 60
@@ -377,6 +437,15 @@ def dishonest_member_tests() -> None:
         after = codes()
         check("T25", "new federation key: 401 until the Authority has it, then 200, no step at b or c",
               (before, after) == ([401, 401], [200, 200]), f"{before} {after}")
+
+        # T26: the same for Keycloak, which fetches d's token keys itself in local mode.
+        wait_for(lambda: keycloak_accepts_keys_of(d) == "User not found", "kc-b knows d", timeout=30)
+        d.server.use_certificate(rogue)
+        bad = keycloak_accepts_keys_of(d)
+        d.server.use_certificate("/tls/d")
+        good = keycloak_accepts_keys_of(d)
+        check("T26", "kc-b refuses token keys from a server with a wrong certificate",
+              (bad, good) == ("Invalid signature", "User not found"), f"{bad} / {good}")
     finally:
         authority.remove(d.id)
         time.sleep(PROPAGATION_WAIT)
@@ -582,7 +651,7 @@ def main() -> None:
     for p in PARTICIPANTS:
         now = int(time.time())
         for path in ("/catalog", "/orders"):
-            forged = jwt.encode({"iss": "http://kc-evil:8080/realms/evil", "sub": "mallory", "aud": ISSUER[p],
+            forged = jwt.encode({"iss": "https://kc-evil/realms/evil", "sub": "mallory", "aud": ISSUER[p],
                                  "iat": now, "exp": now + 120, "jti": str(uuid.uuid4()), "cnf": {"jkt": evil.jkt}},
                                 forger, algorithm="RS256")
             codes[f"{p}{path}"] = signed_call(p, path, forged, evil).status_code
@@ -642,6 +711,7 @@ def main() -> None:
         time.sleep(PROPAGATION_WAIT)
 
     compare_resolvers()
+    plain_http_test()
     dishonest_member_tests()
 
     # Back to the initial state: c leaves again.
