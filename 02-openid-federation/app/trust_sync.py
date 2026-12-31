@@ -29,9 +29,10 @@ import time
 import requests
 
 from federation import Federation
+from tls import https_env
 
 SELF_ID = os.environ["SELF_PARTICIPANT"]
-KC_URL = os.environ["LOCAL_KC_URL"]
+KC_URL = https_env("LOCAL_KC_URL")
 REALM = os.environ["LOCAL_REALM"]
 SYNC_CLIENT_ID = os.environ.get("SYNC_CLIENT_ID", "trust-sync")
 SYNC_CLIENT_SECRET = os.environ["TRUST_SYNC_SECRET"]

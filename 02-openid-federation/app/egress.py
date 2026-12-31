@@ -3,7 +3,7 @@
 Only this participant's app backend calls it (users never do), when a user
 calls ANOTHER participant:
 
-    GET http://egress-a:8080/<target>/<path>      Authorization: Bearer <user token>
+    GET https://egress-a/<target>/<path>      Authorization: Bearer <user token>
 
 Calls to this participant's own services do not come here: the app backend uses
 the internal path of its own gateway.
@@ -27,16 +27,17 @@ The DPoP private key is created at start and never leaves this process.
 import ipaddress
 import json
 import os
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import jwt
 import requests
 
 import dpop
 from federation import Federation, Unavailable
+from tls import HTTPSServer, https_env
 
 SELF_PARTICIPANT = os.environ["SELF_PARTICIPANT"]
-SELF_ISSUER = os.environ["SELF_ISSUER"]
+SELF_ISSUER = https_env("SELF_ISSUER")
 TOKEN_ENDPOINT = f"{SELF_ISSUER}/protocol/openid-connect/token"
 EGRESS_CLIENT_ID = os.environ["EGRESS_CLIENT_ID"]
 EGRESS_SECRET = os.environ["EGRESS_SECRET"]
@@ -145,4 +146,4 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+    HTTPSServer(Handler).serve_forever()

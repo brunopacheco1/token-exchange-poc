@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the resolver's unit tests, start the stack, run T1-T26, print the result.
+# Run the unit tests, start the stack, run T1-T26, print the result.
 # Usage: ./run-tests.sh          (keeps the stack running afterwards)
 #        ./run-tests.sh --down   (stops and removes it afterwards)
 set -euo pipefail

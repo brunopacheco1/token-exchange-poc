@@ -13,7 +13,7 @@ Participants a, b, c. Each has:
     with /catalog (remote) and /orders (local).
 
 Users log in at their app backend and call with the session cookie:
-    POST http://app-<home>:8080/login, then GET http://app-<home>:8080/<target>/<path>.
+    POST https://app-<home>/login, then GET https://app-<home>/<target>/<path>.
 
 At start a and b are members. c runs but is not a member: it joins in T12.
 Runs inside the compose network, so it sees the same hostnames (and token
@@ -57,8 +57,8 @@ UNLINKED = {"a": "anna", "b": "ben", "c": "carl"}
 KC = {p: f"https://kc-{p}" for p in PARTICIPANTS}
 ISSUER = {p: f"{KC[p]}/realms/{p}" for p in PARTICIPANTS}
 GW = {p: f"https://gateway-{p}" for p in PARTICIPANTS}
-APP = {p: f"http://app-{p}:8080" for p in PARTICIPANTS}
-EGRESS_A = "http://egress-a:8080"  # from the tests: its dataspace address (T19)
+APP = {p: f"https://app-{p}" for p in PARTICIPANTS}
+EGRESS_A = "https://egress-a"  # from the tests: its dataspace address (T19)
 ADMIN_USER = os.environ["KC_ADMIN_USER"]
 ADMIN_PW = os.environ["KC_ADMIN_PASSWORD"]
 EGRESS_A_SECRET = os.environ["EGRESS_A_SECRET"]
@@ -318,10 +318,11 @@ class MemberD:
 
 
 def plain_http_test() -> None:
-    """T26: nothing on the dataspace network answers without TLS (a Keycloak in dev mode would)."""
+    """T26: nothing we can reach answers without TLS (a Keycloak in dev mode would)."""
     hosts = {"authority": (80, 443, 7672, 7673)}
     for p in PARTICIPANTS:
-        hosts |= {f"kc-{p}": (80, 443, 8080), f"idp-{p}": (80, 8080, 8443), f"gateway-{p}": (80, 443, 8080)}
+        hosts |= {f"kc-{p}": (80, 443, 8080), f"idp-{p}": (80, 8080, 8443, 9000), f"gateway-{p}": (80, 443, 8080),
+                  f"app-{p}": (80, 443, 8080), f"egress-{p}": (80, 443, 8080)}
     answered = []
     for host, ports in hosts.items():
         for port in ports:
@@ -330,7 +331,7 @@ def plain_http_test() -> None:
                 answered.append(f"{host}:{port} {r.status_code}")
             except requests.ConnectionError:
                 pass
-    check("T26", "Authority, Keycloaks and gateways do not answer on plain http", not answered, str(answered))
+    check("T26", "no Authority, Keycloak, gateway, egress or app answers on plain http", not answered, str(answered))
 
 
 def keycloak_accepts_keys_of(d: MemberD) -> str:
@@ -605,7 +606,7 @@ def main() -> None:
     # T2: services are only reachable through their gateway.
     for p in PARTICIPANTS:
         try:
-            requests.get(f"http://service-{p}:8000/catalog", timeout=3)
+            requests.get(f"https://service-{p}/catalog", timeout=3)
             check("T2", f"service-{p} not reachable without gateway-{p}", False, "service answered")
         except requests.RequestException:
             check("T2", f"service-{p} not reachable without gateway-{p}", True)

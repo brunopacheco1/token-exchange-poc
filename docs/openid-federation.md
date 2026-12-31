@@ -111,7 +111,7 @@ New tests. PoC 1 would fail T21: there, calls stopped about 5 s after the Author
 | T23 | C publishes B's short name or B's issuer | C is never accepted as B |
 | T24 | A is a member of **another** Authority, not ours | 401 |
 | T25 | A changes its federation key | Works again after the Authority has the new key, with no step at B or C |
-| T26 | Wrong certificate, `http` address, or plain `http` on the dataspace network | Refused by the gateways and by Keycloak. Nothing answers on plain `http` |
+| T26 | Wrong certificate, `http` address, or a call on plain `http` | Refused by the gateways and by Keycloak. Nothing answers on plain `http` |
 
 ## Risks
 

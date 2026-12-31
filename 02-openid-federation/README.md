@@ -9,7 +9,8 @@ registry, and what does that change?
 
 **Versions:** Keycloak 26.8.4, LightHouse 0.24.1, OpenID Federation 1.0.
 
-All traffic between participants uses TLS, with certificates from a test CA.
+**TLS is always on**, for every connection between two containers, with certificates from a
+test CA. No setting turns it off.
 Entity identifiers are `https`, as the spec requires.
 
 ## How B trusts A
@@ -50,15 +51,16 @@ TLS makes sure that the server at that address is the right one. The two do diff
 - A wrong certificate means "cannot check", not "not a member". Someone on the network can
   block a participant, but cannot take its place.
 
-TLS covers everything on the dataspace network, and every call to a Keycloak or a gateway.
-Hops inside one participant stay plain `http`: browser → `app-X`, `app-X` → `egress-X`,
-`gateway-X` → `service-X`.
+This also holds inside one participant (browser → `app-X` → `egress-X`, `gateway-X` → `service-X`).
+A service does not start if one of its configured addresses is not `https`
+([`app/tls.py`](app/tls.py)). The only plain `http` is Keycloak's health port, open inside its
+own container only.
 
 ## What is different from PoC 1
 
 | Container | What it is |
 |-----------|------------|
-| `certs` | Runs once: makes the test CA and one certificate per participant. |
+| `certs` | Runs once: makes the test CA and two certificates per participant. |
 | `authority` | The Trust Anchor: [LightHouse](https://github.com/go-oidfed/lighthouse). Signs one statement per member. |
 | `authority-setup` | The operator's first steps, runs once: endpoints, lifetimes, members A and B. |
 | `fed-X` | Answers on Keycloak's address (`kc-X`). Serves X's signed Entity Configuration and passes everything else to Keycloak. Owns X's federation key. |
@@ -66,8 +68,7 @@ Hops inside one participant stay plain `http`: browser → `app-X`, `app-X` → 
 
 `trust-sync-X`, `app-X`, `egress-X`, `gateway-X` and `service-X` do the same as in
 PoC 1. In the gateway and the egress only the lookup of participants changed
-(a few lines each), and the gateway serves `https`. `app.py`, `dpop.py` and `service.py` are
-identical copies.
+(a few lines each). `app.py` and `service.py` only got TLS, and `dpop.py` is an identical copy.
 
 The code to read is [`app/federation.py`](app/federation.py): it builds and checks
 the trust chain. It is our own security code, so it is tested in three ways:
@@ -84,7 +85,7 @@ Needs Docker with Compose, or Podman with `podman compose`, and about 3 GB of fr
 It runs the unit tests, starts the stack, runs T1–T26 and exits non-zero on failure.
 T21 stops the Authority and starts it again. The stack keeps running afterwards.
 
-Only the resolver's unit tests (no stack needed):
+Only the unit tests (no stack needed):
 
 ```bash
 docker compose --profile tests run --rm --build unit
@@ -113,8 +114,8 @@ but running both at once needs twice the memory.
 
 ## Tests
 
-**68 of 68 checks pass** with TLS (2026-12-31): once on a new stack, then twice more on the same
-stack. 36 unit tests of the resolver pass too. To see if those tests are strict enough, we broke
+**68 of 68 checks pass** with TLS (2026-12-31): once on a new stack, then again on the same
+stack. 38 unit tests pass too. To see if the 36 for the resolver are strict enough, we broke
 the resolver on purpose in 31 ways: each time at least one test failed.
 
 Not tested: Podman, and pulling the Keycloak image from `quay.io` (blocked where this was
@@ -185,7 +186,7 @@ that still apply, plus:
   that user a moment after start. It is on its own port, but on the dataspace network.
 - The test CA is made at the first start, and its key is kept in a volume. Certificates live
   90 days. A new one is made only at a start, on the last day. Running services do not reload it.
-- One certificate per participant, shared by `fed-X`, `idp-X` and `gateway-X`.
-- Users reach `app-X` over plain `http`, so the session cookie is not marked `Secure`.
+- Two certificates per participant: one shared by `fed-X`, `idp-X` and `gateway-X`, one by
+  `app-X`, `egress-X` and `service-X`. In production, give each its own.
 - Federation keys are files in a volume (no HSM). If the Authority changes its key,
   running participants follow, but a restarted one needs the new key by hand.

@@ -133,6 +133,7 @@ too. Open question below.
 | 2026-12-06 | **No token replay** (see above). Replaces the dataspace-wide audience, which let a token be replayed at any participant. |
 | 2026-12-06 | Each participant has a separate **egress** (way out) and **gateway** (way in). Kept apart: they face different sides and hold different secrets. |
 | 2026-12-07 | Each participant has an **app backend** (Backend-for-Frontend), separate from the egress. No token in the browser. Own services through the gateway's internal path. |
+| 2026-12-31 | **TLS is always on**, for every connection between two components, also inside one participant. No setting turns it off. Applies to every PoC from 2 on. PoC 1 was built before this rule and uses plain `http`. |
 
 ## Open questions
 

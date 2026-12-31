@@ -14,8 +14,10 @@ import time
 
 import requests
 
-AUTHORITY_ID = os.environ.get("AUTHORITY_ID", "https://authority")
-ADMIN = os.environ.get("AUTHORITY_ADMIN_URL", "https://authority:7673") + "/api/v1/admin"
+from tls import https_env
+
+AUTHORITY_ID = https_env("AUTHORITY_ID", "https://authority")
+ADMIN = https_env("AUTHORITY_ADMIN_URL", "https://authority:7673") + "/api/v1/admin"
 STATEMENT_LIFETIME = int(os.environ.get("STATEMENT_LIFETIME", "600"))
 USER, PASSWORD = "operator", os.environ["AUTHORITY_ADMIN_PASSWORD"]
 

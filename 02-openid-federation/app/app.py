@@ -22,19 +22,21 @@ import json
 import os
 import secrets
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs
 
 import jwt
 import requests
 
+from tls import HTTPSServer, https_env
+
 SELF_PARTICIPANT = os.environ["SELF_PARTICIPANT"]
-SELF_ISSUER = os.environ["SELF_ISSUER"]
+SELF_ISSUER = https_env("SELF_ISSUER")
 TOKEN_ENDPOINT = f"{SELF_ISSUER}/protocol/openid-connect/token"
 APP_CLIENT_ID = os.environ["APP_CLIENT_ID"]
 APP_SECRET = os.environ["APP_SECRET"]
-EGRESS_URL = os.environ["EGRESS_URL"]
-GATEWAY_URL = os.environ["GATEWAY_URL"]
+EGRESS_URL = https_env("EGRESS_URL")
+GATEWAY_URL = https_env("GATEWAY_URL")
 COOKIE = "session"
 
 _sessions: dict[str, str] = {}  # session id -> user's access token. In memory: one instance only.
@@ -69,7 +71,7 @@ class Handler(BaseHTTPRequestHandler):
         if sid is None:
             return self._send(401, {"error": "login failed"})
         self._send(200, {"status": "logged in"},
-                   {"Set-Cookie": f"{COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/"})
+                   {"Set-Cookie": f"{COOKIE}={sid}; HttpOnly; Secure; SameSite=Strict; Path=/"})
 
     def do_GET(self):
         if self.path == "/health":
@@ -112,4 +114,4 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+    HTTPSServer(Handler).serve_forever()

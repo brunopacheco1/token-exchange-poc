@@ -15,9 +15,11 @@
 #   anchor       the Authority's name and PUBLIC key, for every participant (read only)
 # Each participant's PRIVATE federation key is in its own volume (fed-key-X), seen by fed-X only.
 #
-# TLS: everything on the dataspace network, and every call to a Keycloak or gateway. Hops inside
-# one participant (browser -> app-X, app-X -> egress-X, gateway-X -> service-X) are plain http.
-#   ca, tls-X    the test CA's certificate, and each participant's own key and certificate
+# TLS: every connection between two containers. There is no setting to turn it off: a service
+# does not start if one of its addresses is not https (app/tls.py).
+#   ca           the test CA's certificate, for everyone
+#   tls-X        key and certificate of kc-X, idp-X and gateway-X
+#   tls-X-apps   key and certificate of app-X, egress-X and service-X
 #   ca-key       the test CA's private key, seen by the certs container only
 #
 # Networks as in PoC 1, other addresses (10.202.x) and ports (819N).
@@ -46,7 +48,9 @@ x-keycloak-env: &keycloak-env
   KC_HTTPS_CERTIFICATE_FILE: /tls/tls.crt
   KC_HTTPS_CERTIFICATE_KEY_FILE: /tls/tls.key
   KC_TRUSTSTORE_PATHS: /ca/ca.pem  # to fetch other participants' keys
-  KC_HTTP_MANAGEMENT_SCHEME: http  # health check only
+  # The health check runs inside this container, so its port is open there only.
+  KC_HTTP_MANAGEMENT_SCHEME: http
+  KC_HTTP_MANAGEMENT_HOST: 127.0.0.1
   # Keep memory low: three Keycloaks on one laptop.
   JAVA_OPTS_KC_HEAP: "-Xms128m -Xmx384m"
   # Java remembers addresses for 30 s. If another participant's fed-X moves, Keycloak would
@@ -94,8 +98,11 @@ services:
       - ca-key:/ca-key
       - tls-authority:/tls/authority
       - tls-a:/tls/a
+      - tls-a-apps:/tls/a-apps
       - tls-b:/tls/b
+      - tls-b-apps:/tls/b-apps
       - tls-c:/tls/c
+      - tls-c-apps:/tls/c-apps
       - tls-d:/tls/d
       - tls-other-name:/tls/other-name
 
@@ -195,9 +202,9 @@ services:
       SELF_ISSUER: https://kc-a/realms/a
       APP_CLIENT_ID: app-a
       APP_SECRET: ${APP_A_SECRET}
-      EGRESS_URL: http://egress-a:8080
+      EGRESS_URL: https://egress-a
       GATEWAY_URL: https://gateway-a
-    volumes: ["ca:/ca:ro"]
+    volumes: ["ca:/ca:ro", "tls-a-apps:/tls:ro"]
     networks: [a-users, a-apps]
     depends_on:
       fed-a: { condition: service_healthy }
@@ -214,7 +221,10 @@ services:
       EGRESS_CLIENT_ID: egress-a
       EGRESS_SECRET: ${EGRESS_A_SECRET}
       ALLOWED_NET: 10.202.11.0/24
-    volumes: *anchor
+    volumes:
+      - anchor:/anchor:ro
+      - ca:/ca:ro
+      - tls-a-apps:/tls:ro
     networks: [dataspace, a-apps]
     depends_on:
       <<: *depends-on-authority
@@ -230,7 +240,7 @@ services:
       SELF_URL: https://gateway-a
       GATEWAY_CLIENT_ID: gateway-a
       GATEWAY_SECRET: ${GATEWAY_A_SECRET}
-      UPSTREAM: http://service-a:8000
+      UPSTREAM: https://service-a
       INTERNAL_NET: 10.202.11.0/24
     volumes:
       - anchor:/anchor:ro
@@ -248,7 +258,9 @@ services:
     command: ["python", "service.py"]
     environment:
       SERVICE_NAME: service-a
+    volumes: ["tls-a-apps:/tls:ro"]
     networks: [a-internal]
+    depends_on: *depends-on-certs
 
   # ---------------------------------------------------------------- Participant B
   idp-b:
@@ -317,9 +329,9 @@ services:
       SELF_ISSUER: https://kc-b/realms/b
       APP_CLIENT_ID: app-b
       APP_SECRET: ${APP_B_SECRET}
-      EGRESS_URL: http://egress-b:8080
+      EGRESS_URL: https://egress-b
       GATEWAY_URL: https://gateway-b
-    volumes: ["ca:/ca:ro"]
+    volumes: ["ca:/ca:ro", "tls-b-apps:/tls:ro"]
     networks: [b-users, b-apps]
     depends_on:
       fed-b: { condition: service_healthy }
@@ -336,7 +348,10 @@ services:
       EGRESS_CLIENT_ID: egress-b
       EGRESS_SECRET: ${EGRESS_B_SECRET}
       ALLOWED_NET: 10.202.12.0/24
-    volumes: *anchor
+    volumes:
+      - anchor:/anchor:ro
+      - ca:/ca:ro
+      - tls-b-apps:/tls:ro
     networks: [dataspace, b-apps]
     depends_on:
       <<: *depends-on-authority
@@ -352,7 +367,7 @@ services:
       SELF_URL: https://gateway-b
       GATEWAY_CLIENT_ID: gateway-b
       GATEWAY_SECRET: ${GATEWAY_B_SECRET}
-      UPSTREAM: http://service-b:8000
+      UPSTREAM: https://service-b
       INTERNAL_NET: 10.202.12.0/24
     volumes:
       - anchor:/anchor:ro
@@ -370,7 +385,9 @@ services:
     command: ["python", "service.py"]
     environment:
       SERVICE_NAME: service-b
+    volumes: ["tls-b-apps:/tls:ro"]
     networks: [b-internal]
+    depends_on: *depends-on-certs
 
   # ---------------------------------------------------------------- Participant C (joins later)
   idp-c:
@@ -439,9 +456,9 @@ services:
       SELF_ISSUER: https://kc-c/realms/c
       APP_CLIENT_ID: app-c
       APP_SECRET: ${APP_C_SECRET}
-      EGRESS_URL: http://egress-c:8080
+      EGRESS_URL: https://egress-c
       GATEWAY_URL: https://gateway-c
-    volumes: ["ca:/ca:ro"]
+    volumes: ["ca:/ca:ro", "tls-c-apps:/tls:ro"]
     networks: [c-users, c-apps]
     depends_on:
       fed-c: { condition: service_healthy }
@@ -458,7 +475,10 @@ services:
       EGRESS_CLIENT_ID: egress-c
       EGRESS_SECRET: ${EGRESS_C_SECRET}
       ALLOWED_NET: 10.202.13.0/24
-    volumes: *anchor
+    volumes:
+      - anchor:/anchor:ro
+      - ca:/ca:ro
+      - tls-c-apps:/tls:ro
     networks: [dataspace, c-apps]
     depends_on:
       <<: *depends-on-authority
@@ -474,7 +494,7 @@ services:
       SELF_URL: https://gateway-c
       GATEWAY_CLIENT_ID: gateway-c
       GATEWAY_SECRET: ${GATEWAY_C_SECRET}
-      UPSTREAM: http://service-c:8000
+      UPSTREAM: https://service-c
       INTERNAL_NET: 10.202.13.0/24
     volumes:
       - anchor:/anchor:ro
@@ -492,7 +512,9 @@ services:
     command: ["python", "service.py"]
     environment:
       SERVICE_NAME: service-c
+    volumes: ["tls-c-apps:/tls:ro"]
     networks: [c-internal]
+    depends_on: *depends-on-certs
 
   # ---------------------------------------------------------------- Tests
   tests:
@@ -544,7 +566,7 @@ services:
 
   unit:
     <<: *app
-    command: ["python", "-m", "unittest", "test_federation"]
+    command: ["python", "-m", "unittest", "test_federation", "test_tls"]
     network_mode: none
     profiles: [tests]
 
@@ -587,7 +609,10 @@ volumes:
   ca-key:
   tls-authority:
   tls-a:
+  tls-a-apps:
   tls-b:
+  tls-b-apps:
   tls-c:
+  tls-c-apps:
   tls-d:
   tls-other-name:

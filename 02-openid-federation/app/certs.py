@@ -2,7 +2,7 @@
 
     /ca/ca.pem             the CA's certificate, for everyone
     /ca-key/ca.key         the CA's private key, seen by this container only
-    /tls/<x>/tls.crt .key  one certificate per participant, in that participant's own volume
+    /tls/<x>/tls.crt .key  two certificates per participant, each in its own volume
 
 This CA only says "this server really is kc-a". WHO is a member is still decided by the
 Authority's signed statements (federation.py). In real life, use certificates from a public
@@ -22,6 +22,8 @@ KEYCLOAK_UID = 1000  # Keycloak does not run as root, and must read its key
 NAMES = {
     "authority": ["authority"],
     **{p: [f"kc-{p}", f"idp-{p}", f"gateway-{p}"] for p in ("a", "b", "c")},
+    # Its own key: the app and the service must not be able to pose as the Keycloak or the gateway.
+    **{f"{p}-apps": [f"app-{p}", f"egress-{p}", f"service-{p}"] for p in ("a", "b", "c")},
     # For the tests: a dishonest member, and a good certificate for the wrong name.
     "d": ["member-d"],
     "other-name": ["someone-else"],

@@ -1,10 +1,22 @@
-"""An HTTPS server for the Python services that other participants can reach (fed-X, gateway-X).
+"""TLS is always on. There is no setting to turn it off.
 
-Clients need nothing special: the Dockerfile makes our test CA the only one they trust.
+  - HTTPSServer: how every Python service listens.
+  - https_env:   how every service reads the address of another one. It does not start
+                 if that address is not https.
+
+Clients need nothing else: the Dockerfile makes our test CA the only one they trust.
 """
 
+import os
 import ssl
 from http.server import ThreadingHTTPServer
+
+
+def https_env(name: str, default: str | None = None) -> str:
+    url = os.environ.get(name, default)
+    if not url or not url.startswith("https://"):
+        raise SystemExit(f"{name} must be an https address, not {url!r}")
+    return url
 
 
 class HTTPSServer(ThreadingHTTPServer):
