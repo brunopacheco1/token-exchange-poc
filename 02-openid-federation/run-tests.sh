@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the resolver's unit tests, start the stack, run T1-T25, print the result.
+# Run the unit tests, start the stack, run T1-T26, print the result.
 # Usage: ./run-tests.sh          (keeps the stack running afterwards)
 #        ./run-tests.sh --down   (stops and removes it afterwards)
 set -euo pipefail
@@ -15,22 +15,24 @@ elif command -v podman >/dev/null 2>&1; then
 else
   echo "Need docker or podman" >&2; exit 1
 fi
+# --use-aliases: the tests answer as https://member-d on the dataspace network.
 run() { "${COMPOSE[@]}" --profile tests run --rm --no-deps "$@"; }
+tests() { run --use-aliases tests "$@"; }
 
 "${COMPOSE[@]}" --profile tests build
 run unit
 "${COMPOSE[@]}" up -d
 status=0
-run tests || status=$?
+tests || status=$?
 
 # T21: the Authority goes down and comes back. Always start it again.
 trap '"${COMPOSE[@]}" start authority' EXIT
-run tests python tests.py outage-before || status=$?
+tests python tests.py outage-before || status=$?
 "${COMPOSE[@]}" stop authority
-run tests python tests.py outage-during || status=$?
+tests python tests.py outage-during || status=$?
 "${COMPOSE[@]}" start authority
 trap - EXIT
-run tests python tests.py outage-after || status=$?
+tests python tests.py outage-after || status=$?
 
 if [ "${1:-}" = "--down" ]; then
   "${COMPOSE[@]}" --profile tests down -v

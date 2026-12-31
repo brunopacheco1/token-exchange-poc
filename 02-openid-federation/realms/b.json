@@ -1,6 +1,7 @@
 {
   "realm": "b",
   "enabled": true,
+  "sslRequired": "all",
   "accessTokenLifespan": 240,
   "attributes": {
     "allowedProtocolMapperTypesForClientAdministrators": "oidc-audience-mapper"
@@ -28,7 +29,7 @@
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": true,
       "redirectUris": [
-        "http://app-b:8080/*"
+        "https://app-b/*"
       ],
       "fullScopeAllowed": false,
       "protocolMappers": [

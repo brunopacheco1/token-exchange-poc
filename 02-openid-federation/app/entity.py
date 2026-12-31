@@ -15,7 +15,7 @@ Entity Configurations only, never user tokens (those are signed by Keycloak's ke
 import json
 import os
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlsplit
 
 import jwt
@@ -23,6 +23,7 @@ import requests
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from dpop import thumbprint
+from tls import HTTPSServer, https_env
 
 STATEMENT_TYPE = "entity-statement+jwt"
 HOP_BY_HOP = {"connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade", "content-length",
@@ -101,14 +102,14 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     SELF = os.environ["SELF_PARTICIPANT"]
-    ENTITY_ID = os.environ["SELF_ISSUER"]
-    AUTHORITY_ID = os.environ["AUTHORITY_ID"]
-    GATEWAY_URL = os.environ["SELF_GATEWAY_URL"]
-    IDP_URL = os.environ["IDP_URL"]
+    ENTITY_ID = https_env("SELF_ISSUER")
+    AUTHORITY_ID = https_env("AUTHORITY_ID")
+    GATEWAY_URL = https_env("SELF_GATEWAY_URL")
+    IDP_URL = https_env("IDP_URL")
     LIFETIME = int(os.environ.get("STATEMENT_LIFETIME", "600"))
     CONFIG_PATH = urlsplit(ENTITY_ID).path + "/.well-known/openid-federation"
     KEY = FederationKey.load_or_create("/keys/federation.json")
     with open(f"/public/{SELF}.json", "w") as f:
         json.dump({"keys": [KEY.public_jwk]}, f)
     print(f"[fed-{SELF}] entity {ENTITY_ID}, federation key {KEY.public_jwk['kid']}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+    HTTPSServer(Handler).serve_forever()

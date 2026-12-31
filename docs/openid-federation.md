@@ -1,7 +1,7 @@
 # PoC 2 – OpenID Federation
 
-Folder: [`02-openid-federation/`](../02-openid-federation/README.md) – steps 0–4 are built, 64/64
-checks pass (T1–T25). **TLS (step 5) is not done yet.**
+Folder: [`02-openid-federation/`](../02-openid-federation/README.md) – steps 0–5 are built, 68/68
+checks pass (T1–T26), with TLS. The final comparison (step 6) is still to do.
 Implements [the common scenario](scenario.md). Compare with [PoC 1](keycloak.md).
 
 ## The question
@@ -83,7 +83,7 @@ P2 and P3 were confirmed on 2026-12-22. P1, P4 and P5 follow the plan.
 | # | Decision | Why | Price |
 |---|----------|-----|-------|
 | P1 | Write our own small resolver, for **one level only** (member → Authority). Refuse anything it does not know: `metadata_policy`, `constraints`, `crit`. | We found no maintained general Python library on PyPI (`fedservice` dates from 2020; `spid-cie-oidc` targets the Italian SPID/CIE federation). | It is security code we wrote. We compare its answers with LightHouse's resolve endpoint in the tests. |
-| P2 | Start with **HTTP**, as in PoC 1. Add TLS with a test CA as a last, separate step. | Finds trust problems before certificate problems. | Not compliant with the spec until that step is done. |
+| P2 | Start with **HTTP**, as in PoC 1. Add TLS with a test CA as a last, separate step. | Finds trust problems before certificate problems. | Not compliant with the spec until that step was done (2026-12-31). |
 | P3 | Statements live **10 min**; members re-check every **5 s**. If the Authority says "not found": distrust now. If it does not answer: keep the last valid chain until it expires. | Fast removal and outage tolerance together. | During an outage, or if someone blocks the link to the Authority, a removed member stays trusted for up to 10 min. |
 | P4 | Each participant checks chains itself. No central resolver. | Asking the Authority's resolver would put it back in the path of every decision. | More code at each participant. |
 | P5 | Copy PoC 1's code into the new folder instead of sharing it. | Every folder stays complete, and PoC 1 stays frozen as a baseline. | Fixes must be made twice. |
@@ -99,8 +99,8 @@ Each step ends with a check. If it fails, we stop and rethink before going on.
 | 2. First pair | Compose with the Authority, A and B; `fed-X` in front of each Keycloak | **Done.** T1–T8 pass for A ↔ B, both trust modes |
 | 3. Membership | C joins, A is removed | **Done.** T9, T10 and T12 pass, and **only the Authority** acts when C joins |
 | 4. Attacks and outage | T11, T13–T20 and the new tests below | **Done.** All pass on a fresh stack, and twice more on the same stack |
-| 5. TLS | Test CA, `https` identifiers | **Next.** All tests pass again |
-| 6. Compare | README, C4 diagram, the PoC 2 column in the [roadmap table](ROADMAP.md#how-we-compare-them) | Every row filled with a measured or sourced value |
+| 5. TLS | Test CA, `https` identifiers | **Done.** All tests pass again, and T26 |
+| 6. Compare | **Next.** README, C4 diagram, the PoC 2 column in the [roadmap table](ROADMAP.md#how-we-compare-them) | Every row filled with a measured or sourced value |
 
 New tests. PoC 1 would fail T21: there, calls stopped about 5 s after the Authority did (measured).
 
@@ -111,6 +111,7 @@ New tests. PoC 1 would fail T21: there, calls stopped about 5 s after the Author
 | T23 | C publishes B's short name or B's issuer | C is never accepted as B |
 | T24 | A is a member of **another** Authority, not ours | 401 |
 | T25 | A changes its federation key | Works again after the Authority has the new key, with no step at B or C |
+| T26 | Wrong certificate, `http` address, or a call on plain `http` | Refused by the gateways and by Keycloak. Nothing answers on plain `http` |
 
 ## Risks
 
@@ -123,7 +124,8 @@ New tests. PoC 1 would fail T21: there, calls stopped about 5 s after the Author
 
 ## Open questions
 
-- `jwks_uri` is signed as an address, but the keys behind it are not. The spec's
+- `jwks_uri` is signed as an address, but the keys behind it are not: they are protected by
+  TLS only. The spec's
   `signed_jwks_uri` fixes that for the gateway. Can Keycloak's identity provider
   use it for local mode? *(to verify)*
 - inmor targets a version **1.1** of the spec. What changed since 1.0? *(to verify)*

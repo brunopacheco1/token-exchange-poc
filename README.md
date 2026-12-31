@@ -36,7 +36,7 @@ Each folder in this repository implements **the same scenario** with a
 | # | Folder         | Technology                                  | Status   |
 |---|----------------|---------------------------------------------|----------|
 | 1 | `01-keycloak/` | Keycloak 26.8.4: Authority registry + participants A, B, C (each with Keycloak, trust-sync, app backend, egress, gateway, service); no token replay (identity chaining + DPoP) | Built – 53/53 checks pass (T1–T20, every pair) |
-| 2 | `02-openid-federation/` | OpenID Federation 1.0: signed trust chains replace the registry | Built except TLS – 64/64 checks pass (T1–T25), see [the design](docs/openid-federation.md) |
+| 2 | `02-openid-federation/` | OpenID Federation 1.0: signed trust chains replace the registry | Built, with TLS – 68/68 checks pass (T1–T26), see [the design](docs/openid-federation.md) |
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for other candidates.
 

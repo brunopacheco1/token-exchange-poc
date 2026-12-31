@@ -13,10 +13,10 @@ import requests
 from cryptography.hazmat.primitives.asymmetric import ec
 
 import federation
-from federation import Federation, Unavailable
+from federation import Federation, InvalidChain, Unavailable
 
-TA, OTHER_TA = "http://authority", "http://other-authority"
-A, B = "http://kc-a/realms/a", "http://kc-b/realms/b"
+TA, OTHER_TA = "https://authority", "https://other-authority"
+A, B = "https://kc-a/realms/a", "https://kc-b/realms/b"
 WELL_KNOWN = "/.well-known/openid-federation"
 
 
@@ -69,7 +69,7 @@ class World:
                 return 200, self.make(url, {
                     "iss": e, "sub": e, "jwks": {"keys": [key.jwk]}, "authority_hints": [TA], "metadata": {
                         "openid_provider": {"issuer": e, "jwks_uri": e + "/certs"},
-                        "dataspace_participant": {"gateway_url": "http://gw"}}}, key)
+                        "dataspace_participant": {"gateway_url": "https://gw"}}}, key)
         raise AssertionError(f"unexpected call to {url}")
 
 
@@ -91,7 +91,7 @@ class Base(unittest.TestCase):
 class ValidChain(Base):
     def test_member_is_accepted(self):
         p = self.f.participant_for_issuer(A)
-        self.assertEqual((p["id"], p["issuer"], p["jwks_uri"], p["gateway_url"]), ("a", A, A + "/certs", "http://gw"))
+        self.assertEqual((p["id"], p["issuer"], p["jwks_uri"], p["gateway_url"]), ("a", A, A + "/certs", "https://gw"))
 
     def test_all_members_and_by_name(self):
         self.assertEqual([p["id"] for p in self.f.participants()], ["a", "b"])
@@ -114,7 +114,7 @@ class ValidChain(Base):
 
 class RefusedChain(Base):
     def test_unknown_entity_is_refused_and_never_contacted(self):
-        self.refused("http://kc-evil/realms/evil")
+        self.refused("https://kc-evil/realms/evil")
         self.assertFalse([c for c in self.w.calls if "evil" in c])
 
     def test_issuer_that_is_not_text(self):
@@ -144,7 +144,7 @@ class RefusedChain(Base):
             if url == A + WELL_KNOWN:
                 h, p, s = body.split(".")
                 claims = jwt.decode(body, options={"verify_signature": False})
-                claims["metadata"]["openid_provider"]["jwks_uri"] = "http://attacker/certs"
+                claims["metadata"]["openid_provider"]["jwks_uri"] = "https://attacker/certs"
                 body = ".".join([h, jwt.utils.base64url_encode(json.dumps(claims).encode()).decode(), s])
             return status, body
         self.f._get = tamper
@@ -211,7 +211,7 @@ class Impersonation(Base):
     def config(self, provider=None, member=None):
         self.w.changes[A + WELL_KNOWN] = {"metadata": {
             "openid_provider": {"issuer": A, "jwks_uri": A + "/certs"} | (provider or {}),
-            "dataspace_participant": {"gateway_url": "http://gw"} | (member or {})}}
+            "dataspace_participant": {"gateway_url": "https://gw"} | (member or {})}}
 
     def test_own_short_name_is_overruled_by_the_authority(self):
         self.config(member={"participant_id": "b"})
@@ -222,10 +222,35 @@ class Impersonation(Base):
         self.w.changes["statement:" + A] = {"metadata": None}
         self.refused()
 
+    def test_http_member_is_never_contacted(self):
+        plain = A.replace("https://", "http://")
+        self.refused(plain)
+        self.assertEqual(self.w.calls, [])
+
+    def test_http_addresses(self):
+        for kind, name in (("openid_provider", "jwks_uri"), ("dataspace_participant", "gateway_url")):
+            with self.subTest(name):
+                self.setUp()
+                own = {"openid_provider": {"issuer": A, "jwks_uri": A + "/certs"},
+                       "dataspace_participant": {"gateway_url": "https://gw"}}
+                own[kind][name] = "http://plain"
+                self.w.changes[A + WELL_KNOWN] = {"metadata": own}
+                self.refused()
+
+    def test_http_endpoint_at_the_authority(self):
+        self.w.changes[TA + WELL_KNOWN] = {"metadata": {"federation_entity": {
+            "federation_fetch_endpoint": "http://authority/fetch", "federation_list_endpoint": TA + "/list"}}}
+        self.refused()
+        self.assertNotIn("http://authority/fetch", self.w.calls)
+
+    def test_http_authority(self):
+        with self.assertRaises(InvalidChain):
+            Federation("http://authority", [])
+
     def test_values_set_by_the_authority_win(self):
         self.w.changes["statement:" + A] = {"metadata": {
-            "dataspace_participant": {"participant_id": "a", "gateway_url": "http://set-by-authority"}}}
-        self.assertEqual(self.f.participant_for_issuer(A)["gateway_url"], "http://set-by-authority")
+            "dataspace_participant": {"participant_id": "a", "gateway_url": "https://set-by-authority"}}}
+        self.assertEqual(self.f.participant_for_issuer(A)["gateway_url"], "https://set-by-authority")
 
     def test_another_issuer(self):
         self.config(provider={"issuer": B})
@@ -332,7 +357,7 @@ class Outage(Base):
         with mock.patch.object(federation, "MAX_UNKNOWN", 10):
             self.f.participant_for_issuer(A)
             for i in range(50):
-                self.refused(f"http://evil-{i}")
+                self.refused(f"https://evil-{i}")
             self.assertLessEqual(len(self.f._checked), 11)
             self.assertEqual(self.f.participant_for_issuer(A)["id"], "a")
 

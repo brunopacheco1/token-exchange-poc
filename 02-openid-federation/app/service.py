@@ -7,7 +7,9 @@ It echoes what it received, so the tests can check the claims (test T6).
 
 import json
 import os
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+
+from tls import HTTPSServer
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -33,4 +35,4 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+    HTTPSServer(Handler).serve_forever()

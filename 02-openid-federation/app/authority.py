@@ -14,8 +14,10 @@ import time
 
 import requests
 
-AUTHORITY_ID = os.environ.get("AUTHORITY_ID", "http://authority:7672")
-ADMIN = os.environ.get("AUTHORITY_ADMIN_URL", "http://authority:7673") + "/api/v1/admin"
+from tls import https_env
+
+AUTHORITY_ID = https_env("AUTHORITY_ID", "https://authority")
+ADMIN = https_env("AUTHORITY_ADMIN_URL", "https://authority:7673") + "/api/v1/admin"
 STATEMENT_LIFETIME = int(os.environ.get("STATEMENT_LIFETIME", "600"))
 USER, PASSWORD = "operator", os.environ["AUTHORITY_ADMIN_PASSWORD"]
 
@@ -94,7 +96,7 @@ def setup() -> None:
             api("POST", "/federation-endpoints", json=endpoint)
     set_lifetime(STATEMENT_LIFETIME)
     for p, keys in members.items():
-        register(p, f"http://kc-{p}:8080/realms/{p}", keys)
+        register(p, f"https://kc-{p}/realms/{p}", keys)
 
     anchor = {"entity_id": AUTHORITY_ID, "jwks": api("GET", "/entity-configuration/jwks").json()}
     with open("/anchor/anchor.json", "w") as f:

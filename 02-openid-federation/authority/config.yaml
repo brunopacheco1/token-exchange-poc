@@ -1,8 +1,12 @@
 # The Authority: LightHouse as OpenID Federation Trust Anchor.
 # Members, endpoints and statement lifetimes are set through its admin API (app/authority.py).
-entity_id: "http://authority:7672"
+entity_id: "https://authority"
 server:
-  port: 7672
+  tls:  # always port 443
+    enabled: true
+    redirect_http: false
+    cert: /tls/tls.crt
+    key: /tls/tls.key
 signing:
   kms: filesystem
   pk_backend: db
@@ -17,6 +21,10 @@ api:
     enabled: true
     users_enabled: true
     port: 7673
+    tls:
+      enabled: true
+      cert: /tls/tls.crt
+      key: /tls/tls.key
 cache:
   # LightHouse keeps a signed statement until one minute before it expires, so members
   # could receive one with only a minute left. Always sign a fresh one instead: how long

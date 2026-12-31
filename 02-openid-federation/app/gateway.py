@@ -5,11 +5,11 @@ variables: the same code runs at every participant.
 Two ways in, same authorization rules behind them:
 
   From other participants (their egress), over the dataspace network:
-    GET http://gateway-b:8080/<path>
+    GET https://gateway-b/<path>
     Authorization: DPoP <token>       DPoP: <proof>
 
   From this participant's own app backend (own users), over the internal app network:
-    GET http://gateway-b:8080/<path>
+    GET https://gateway-b/<path>
     Authorization: Bearer <user token>
   Accepted only from INTERNAL_NET, and only for tokens of its own Keycloak aimed at
   this gateway. From anywhere else a bearer token is refused.
@@ -33,21 +33,22 @@ Then the request is forwarded to the local service with identity headers.
 import ipaddress
 import json
 import os
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import jwt
 import requests
 
 import dpop
 from federation import Federation, Unavailable
+from tls import HTTPSServer, https_env
 
 SELF_PARTICIPANT = os.environ["SELF_PARTICIPANT"]
-SELF_ISSUER = os.environ["SELF_ISSUER"]
-SELF_URL = os.environ["SELF_URL"]  # the URL callers use for this gateway (DPoP htu)
+SELF_ISSUER = https_env("SELF_ISSUER")
+SELF_URL = https_env("SELF_URL")  # the URL callers use for this gateway (DPoP htu)
 TOKEN_ENDPOINT = f"{SELF_ISSUER}/protocol/openid-connect/token"
 GATEWAY_CLIENT_ID = os.environ["GATEWAY_CLIENT_ID"]
 GATEWAY_SECRET = os.environ["GATEWAY_SECRET"]
-UPSTREAM = os.environ["UPSTREAM"]
+UPSTREAM = https_env("UPSTREAM")
 INTERNAL_NET = ipaddress.ip_network(os.environ["INTERNAL_NET"])  # own app backend's network
 
 # Use case -> trust mode, and the role needed when the user is known locally.
@@ -214,4 +215,4 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+    HTTPSServer(Handler).serve_forever()
