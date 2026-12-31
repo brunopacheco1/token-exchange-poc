@@ -29,7 +29,7 @@
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": true,
       "redirectUris": [
-        "http://app-b:8080/*"
+        "https://app-b/*"
       ],
       "fullScopeAllowed": false,
       "protocolMappers": [
